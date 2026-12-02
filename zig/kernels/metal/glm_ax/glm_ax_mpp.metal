@@ -12,7 +12,10 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-constant constexpr int GM_D = 576, GM_RANK = 512, GM_HEADS = 64, GM_BK = 128;
+#ifndef GM_HEADS_N // tensor parallel with GLM_AX_TP_HEADS: one rank's 32 heads
+#define GM_HEADS_N 64
+#endif
+constant constexpr int GM_D = 576, GM_RANK = 512, GM_HEADS = GM_HEADS_N, GM_BK = 128;
 
 // The caches' rows (GLM_AX_K8=1 builds these with GX_K8): the latent cache's are bf16 [576] (512 latent, 64 roped),
 // or 8-bit codes [576] then nine half scales (the eight 64-wide latent groups, the roped 64), 608 bytes; the index

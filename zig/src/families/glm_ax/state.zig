@@ -10,7 +10,23 @@ pub const window_rows = 16;
 pub var prompt_rows: usize = prompt_rows_max;
 pub const prompt_rows_max = 8192; // prompt chunks of 8192 rows: bigger expert groups (measured +6% at 4096 over 2048, +3-5% more at 8192)
 /// Rows the indexer scores at once: its scores buffer is these rows by the context.
-pub const score_rows = 64;
+/// GLM_AX_SCORE_ROWS (set at model load, 64-2048, a multiple of 64; 64 by default): larger blocks, fewer launches and
+/// barriers, a top-k launch wide enough to fill the GPU. Bit-identical at any size (a row's scores and its top-k are
+/// its own; blocks start at multiples of 64, so a row keeps its place in the 64-row score tiles).
+/// GLM_AX_SCORE_DB=1 (set at model load): two score blocks, block k+1's scores beside block k's top-k.
+/// GLM_AX_SCORE_MIB (default 1024): the scores buffer's cap; the rows shrink (to 64 at least) to fit the context.
+pub var score_rows: usize = 64;
+pub var score_bufs: usize = 1;
+pub var score_mib: usize = 1024;
+/// The score rows a block at `capacity` positions (`rows` a forward at most): score_rows, cut to the cap.
+pub fn scoreRowsFor(capacity: usize, rows: usize) usize {
+    const cap_rows = score_mib * (1 << 20) / (@max(capacity, 1) * 4 * scoreBufsFor(rows)) / 64 * 64;
+    return @min(rows, @max(@min(score_rows, cap_rows), 64));
+}
+/// Score blocks a Scratch of `rows` rows holds: two with GLM_AX_SCORE_DB for prompt chunks, one for decode windows.
+pub fn scoreBufsFor(rows: usize) usize {
+    return if (rows > window_rows) score_bufs else 1;
+}
 /// Rows the attention kernel takes a launch (its partial sums' buffer).
 pub const attend_rows = 16;
 /// Blocks a decode row's key list splits into for the tensor-unit attention (gx_sparse_split / gx_sparse_combine).
@@ -26,6 +42,14 @@ pub fn keyBytes() usize {
 pub fn indexBytes() usize {
     return if (k8i) 136 else 128 * 2;
 }
+/// Tensor parallel with the KV split by token (set at model load): a rank keeps only its own positions, blocks of
+/// 256 alternating between the two ranks, at local slots (pos / 512) * 256 + pos % 256 (glm_ax/tp.zig).
+pub var kv_shard: bool = false;
+/// Cache rows a layer holds for `capacity` positions: every position, or one rank's share of them.
+pub fn slotsFor(capacity: usize) usize {
+    return if (kv_shard) (capacity + 511) / 512 * 256 else capacity;
+}
+
 /// The x projections' stacked row on a full layer (q_a, kv_a, wk, padded weights_proj).
 pub const proj_width = 2816;
 const splits = 16;
@@ -37,16 +61,41 @@ fn stack(c: *const cfg.Config) usize {
     return c.layers + c.mtp;
 }
 
-fn fulls(c: *const cfg.Config) usize {
+/// Tandem (set at model load): the stack's layers this process's caches hold (main layers, then the MTP layer at
+/// index c.layers); null: every one. One model a process uses it; a second (the one-Mac tandem check) passes its
+/// own to Cache.initWith.
+pub const Owned = std.StaticBitSet(cfg.max_layers);
+pub var owned: ?Owned = null;
+
+fn has(set: ?Owned, i: usize) bool {
+    return if (set) |o| o.isSet(i) else true;
+}
+
+fn layersIn(c: *const cfg.Config, set: ?Owned) usize {
     var n: usize = 0;
-    for (0..stack(c)) |i| n += @intFromBool(c.full.isSet(i));
+    for (0..stack(c)) |i| n += @intFromBool(has(set, i));
+    return n;
+}
+
+fn fulls(c: *const cfg.Config, set: ?Owned) usize {
+    var n: usize = 0;
+    for (0..stack(c)) |i| n += @intFromBool(c.full.isSet(i) and has(set, i));
     return n;
 }
 
 /// Bytes a stream of `capacity` positions holds in caches.
 pub fn cacheBytes(c: *const cfg.Config, capacity: usize) usize {
-    return @as(usize, c.vocab) * 2 + window_rows * @as(usize, c.hidden) * 4 + capacity * (stack(c) * keyBytes() + fulls(c) * indexBytes());
+    return @as(usize, c.vocab) * 2 + window_rows * @as(usize, c.hidden) * 4 + slotsFor(capacity) * (layersIn(c, owned) * keyBytes() + fulls(c, owned) * indexBytes());
 }
+
+/// Whether caches join the server's residency set (two-Mac tensor parallel: GLM_AX_NO_RESIDENT_CACHES=1 leaves them out).
+/// Measured at a 1M context (a 49.8 GiB cache), a 28-row prompt: 119 s with the cache in the set, 41 s with it left
+/// out, 0.27 s with no set at all (GLM_AX_NO_RESIDENCY=1); at 64k the set is worth 1,004 against 776 tok/s of prefill.
+pub var caches_resident: bool = true;
+
+/// Tandem's rank 0 (set by its driver): each cache made (true) or freed (false) here is made or freed on the peer.
+pub const Hook = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, cache: *Cache, made: bool) void };
+pub var cache_hook: ?Hook = null;
 
 pub const Cache = struct {
     kv: mtl.Buffer, // each layer's keys [capacity, 576] (the MTP layer after the main stack)
@@ -67,24 +116,44 @@ pub const Cache = struct {
     /// one backend call's end and the next's start (the engine and the sampler outside them).
     prof: struct { verify: u64 = 0, verify_wall: f64 = 0, verify_gpu: f64 = 0, draft: u64 = 0, draft_wall: f64 = 0, draft_gpu: f64 = 0, gap: f64 = 0, last_end: i128 = 0 } = .{},
     index_at: [cfg.max_layers]usize = @splat(0),
+    /// Each layer's keys' offset in `kv` (a tandem rank's caches hold its own layers only).
+    key_at: [cfg.max_layers]usize = @splat(0),
+    /// The stream's id on a tandem pair (rank 0 numbers its caches; the peer's copy has the same id).
+    tp_id: u32 = 0,
     capacity: usize,
+    /// Rows a layer holds (slotsFor(capacity): the capacity, or this rank's share of it).
+    slots: usize = 0,
     len: usize = 0,
     follow: ?mtl.ResidencySet.Follow = null,
 
     pub fn setResident(self: *Cache, hook: ?mtl.ResidencySet.Follow) void {
+        if (!caches_resident) return;
         if (self.follow) |f| mtl.resident.fields.apply(self, f, false);
         self.follow = hook;
         if (hook) |f| mtl.resident.fields.apply(self, f, true);
     }
 
     pub fn init(device: mtl.Device, c: *const cfg.Config, capacity: usize) !Cache {
-        var out = Cache{ .kv = undefined, .index = undefined, .logits = undefined, .hidden = undefined, .capacity = capacity };
+        var out = try initWith(device, c, capacity, owned);
+        if (cache_hook) |h| h.f(h.ctx, &out, true);
+        return out;
+    }
+
+    /// `init` holding the stack's layers in `set` (null: all), not announced to a tandem peer.
+    pub fn initWith(device: mtl.Device, c: *const cfg.Config, capacity: usize, set: ?Owned) !Cache {
+        const slots = slotsFor(capacity);
+        var out = Cache{ .kv = undefined, .index = undefined, .logits = undefined, .hidden = undefined, .capacity = capacity, .slots = slots };
         var index: usize = 0;
-        for (0..stack(c)) |i| if (c.full.isSet(i)) {
+        for (0..stack(c)) |i| if (c.full.isSet(i) and has(set, i)) {
             out.index_at[i] = index;
-            index += capacity * indexBytes();
+            index += slots * indexBytes();
         };
-        out.kv = try device.buffer(stack(c) * capacity * keyBytes(), mtl.ResourceOptions.private);
+        var kat: usize = 0;
+        for (0..stack(c)) |i| if (has(set, i)) {
+            out.key_at[i] = kat;
+            kat += slots * keyBytes();
+        };
+        out.kv = try device.buffer(@max(kat, 16), mtl.ResourceOptions.private);
         errdefer out.kv.deinit();
         out.index = try device.buffer(@max(index, 16), mtl.ResourceOptions.private);
         errdefer out.index.deinit();
@@ -96,7 +165,7 @@ pub const Cache = struct {
 
     /// Layer `l`'s keys in `kv`.
     pub fn keys(self: *const Cache, l: usize) usize {
-        return l * self.capacity * keyBytes();
+        return self.key_at[l];
     }
 
     /// Full layer `l`'s index keys in `index`.
@@ -105,6 +174,12 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
+        if (cache_hook) |h| h.f(h.ctx, self, false);
+        self.deinitQuiet();
+    }
+
+    /// `deinit` not announced to a tandem peer.
+    pub fn deinitQuiet(self: *Cache) void {
         self.setResident(null);
         self.kv.deinit();
         self.index.deinit();
@@ -141,7 +216,7 @@ fn sizes(c: *const cfg.Config, capacity: usize, rows: usize) [fields.len]usize {
         r * c.i_heads * c.i_dim * 2, // iqr: roped for the tensor-unit scores
         r * nh * (c.kv_lora + c.rope) * 2, // qlat: each head's latent query and its roped 64
         16, // qrope (unused)
-        @as(usize, @min(r, score_rows)) * capacity * 4, // score
+        scoreRowsFor(capacity, r) * scoreBufsFor(r) * capacity * 4, // score: one block of rows (two: GLM_AX_SCORE_DB)
         r * c.i_topk * 4, // keys
         r * @sizeOf(Row), // rowtab
         attend_rows * nh * splits * (c.kv_lora + 2) * 4, // partial
@@ -230,6 +305,9 @@ pub const Scratch = struct {
     route: [7]mtl.Buffer,
     rows: usize,
     capacity: usize,
+    /// The indexer's score block (rows) and blocks held (2: block k+1 scored beside block k's top-k).
+    score_rows: usize = 64,
+    score_bufs: usize = 1,
     /// The last forward's command-buffer GPU seconds (the round profile).
     last_gpu: f64 = 0,
 
@@ -252,6 +330,9 @@ pub const Scratch = struct {
         }
         s.rows = rows;
         s.capacity = capacity;
+        s.score_rows = scoreRowsFor(capacity, rows);
+        s.score_bufs = scoreBufsFor(rows);
+        s.last_gpu = 0;
         return s;
     }
 

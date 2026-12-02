@@ -52,6 +52,27 @@ inline half gx_qscale(float amax) { return half(amax / 127.0f); }
 inline char gx_qcode(float v, half s) { return float(s) > 0.0f ? char(clamp(rint(v / float(s)), -127.0f, 127.0f)) : char(0); }
 #endif
 
+// Tensor parallel with the caches split by token (GX_TP_KV, GX_TP_RANK): glm_ax.metal's slot helpers.
+#ifndef GX_TPKV_FNS
+#define GX_TPKV_FNS
+#ifdef GX_TP_KV
+inline bool gx_owned(uint pos) { return ((pos >> 8) & 1u) == GX_TP_RANK; }
+inline uint gx_slot(uint pos) { return (pos >> 9) * 256u + (pos & 255u); }
+inline uint gx_local_count(uint pos) {
+  const uint n = pos + 1u, rem = n & 511u;
+  return (n >> 9) * 256u + (GX_TP_RANK == 0u ? min(rem, 256u) : (rem > 256u ? rem - 256u : 0u));
+}
+#endif
+#endif
+// The last key (slot) a row at position p sees: p itself, or this rank's last slot at or before p (-1: none).
+inline int gx_last_key(int p) {
+#ifdef GX_TP_KV
+  return int(gx_local_count(uint(p))) - 1;
+#else
+  return p;
+#endif
+}
+
 // A transposed right operand's element e: the row it comes from (here a key) and its column (a latent dim).
 #ifndef TF_SIMD_FRAGS
 inline short t_key(short e, short2 home) { return home.y + (e >> 2) * 8; }
@@ -304,7 +325,7 @@ inline frag<bfloat> gx_ix_frag(const device bfloat* r0, const device bfloat* r1,
   const int b0 = int(tg.x) * 64, r0 = int(tg.y) * tile_rows;
   const int rows = min(tile_rows, int(a.rows) - r0);
   if (rows <= 0) return;
-  const int last = int(a.p0) + r0 + rows - 1; // the tile's last row sees keys through its own position
+  const int last = gx_last_key(int(a.p0) + r0 + rows - 1); // the tile's last row sees keys through its own position
   if (b0 > last) return;
   const uint t = sg * 32 + lane;
   for (uint i = t; i < 64 * (IX_DIM / 8); i += 32 * sgs) { // the 64 keys, 16 bytes a load (past the last: the last)
@@ -364,7 +385,7 @@ inline frag<bfloat> gx_ix_frag(const device bfloat* r0, const device bfloat* r1,
     for (short e = 0; e < 8; e++) {
       const int r = tm + home.y + (e >> 2) * 8;
       const int b = b0 + 16 * j + home.x + TF_COL(e);
-      if (r < rows && b <= int(a.p0) + r0 + r) scores[size_t(r0 + r) * a.s_stride + b] = total[j][e];
+      if (r < rows && b <= gx_last_key(int(a.p0) + r0 + r)) scores[size_t(r0 + r) * a.s_stride + b] = total[j][e];
     }
   }
 }

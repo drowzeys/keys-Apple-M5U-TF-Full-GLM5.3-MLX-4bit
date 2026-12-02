@@ -45,6 +45,22 @@ inline char gx_qcode(float v, half s) { return float(s) > 0.0f ? char(clamp(rint
 #endif
 constant constexpr uint IH = 32, ID = 128, IROPE = 64, TOPK = 2048, IW = 64;
 
+// Tensor parallel with the caches split by token (GX_TP_KV, GX_TP_RANK 0u or 1u): blocks of 256 positions alternate
+// between the two ranks, each keeping its own at local slots (pos / 512) * 256 + pos % 256 (glm_ax/tp.zig).
+#ifndef GX_TPKV_FNS
+#define GX_TPKV_FNS
+#ifdef GX_TP_KV
+inline bool gx_owned(uint pos) { return ((pos >> 8) & 1u) == GX_TP_RANK; }
+inline uint gx_slot(uint pos) { return (pos >> 9) * 256u + (pos & 255u); }
+// positions 0..pos this rank owns
+inline uint gx_local_count(uint pos) {
+  const uint n = pos + 1u, rem = n & 511u;
+  return (n >> 9) * 256u + (GX_TP_RANK == 0u ? min(rem, 256u) : (rem > 256u ? rem - 256u : 0u));
+}
+#endif
+#endif
+
+
 // A row: its position and where its key list starts in `keys` (the top-k writes `nkeys`; shared layers read it).
 struct gx_row {
   uint slot, pos, list, nkeys;
@@ -350,8 +366,14 @@ kernel void gx_prep(const device bfloat* qa [[buffer(0)]], const device bfloat* 
   const float rq = precise::rsqrt(vq / float(QA) + a.eps), rk = precise::rsqrt(vk / float(LAT) + a.eps);
   for (uint i = t; i < QA; i += 256) qr[ulong(row) * QA + i] = bfloat(float(w_qa[i]) * (float(x[i]) * rq));
   const gx_row r = rows[row];
+#ifdef GX_TP_KV
+  if (!gx_owned(r.pos)) return; // a row a threadgroup: the whole group leaves (the peer caches this key)
+  const ulong kslot = gx_slot(r.pos);
+#else
+  const ulong kslot = r.pos;
+#endif
 #ifndef GX_K8
-  device bfloat* key = cache + ulong(r.pos) * KEY;
+  device bfloat* key = cache + kslot * KEY;
   for (uint i = t; i < LAT; i += 256) key[i] = bfloat(float(w_kva[i]) * (float(k[i]) * rk));
   if (t < ROPE / 2) {
     const float2 o = gx_rope(float(k[LAT + 2 * t]), float(k[LAT + 2 * t + 1]), r.pos, inv, t);
@@ -360,7 +382,7 @@ kernel void gx_prep(const device bfloat* qa [[buffer(0)]], const device bfloat* 
   }
 #else
   // the values as bf16 (as the bf16 cache holds them), then each 64-wide group's codes under its own scale
-  device gx_kt* key = cache + ulong(r.pos) * GX_KROW;
+  device gx_kt* key = cache + kslot * GX_KROW;
   const float v0 = float(bfloat(float(w_kva[t]) * (float(k[t]) * rk)));
   const float v1 = float(bfloat(float(w_kva[t + 256]) * (float(k[t + 256]) * rk)));
   float2 o = float2(0.0f);
@@ -496,15 +518,21 @@ kernel void gx_index_key(const device bfloat* ik [[buffer(0)]], const device bfl
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const gx_row r = rows[row];
+#ifdef GX_TP_KV
+  if (!gx_owned(r.pos)) return; // a row a threadgroup (one simdgroup)
+  const ulong islot = gx_slot(r.pos);
+#else
+  const ulong islot = r.pos;
+#endif
   const float2 o = gx_rope(y[2 * lane], y[2 * lane + 1], r.pos, inv, lane);
 #ifndef GX_K8I
-  device bfloat* key = cache + ulong(r.pos) * ID;
+  device bfloat* key = cache + islot * ID;
   key[lane] = bfloat(o.x);
   key[IROPE / 2 + lane] = bfloat(o.y);
   key[IROPE + lane] = bfloat(y[IROPE + lane]);
   key[IROPE + 32 + lane] = bfloat(y[IROPE + 32 + lane]);
 #else
-  device gx_it* key = cache + ulong(r.pos) * GX_IROW;
+  device gx_it* key = cache + islot * GX_IROW;
   const float a0 = float(bfloat(o.x)), a1 = float(bfloat(o.y));
   const float b0 = float(bfloat(y[IROPE + lane])), b1 = float(bfloat(y[IROPE + 32 + lane]));
   const half s0 = gx_qscale(simd_max(max(fabs(a0), fabs(a1)))), s1 = gx_qscale(simd_max(max(fabs(b0), fabs(b1))));
@@ -532,6 +560,11 @@ kernel void gx_index_scores(const device bfloat* q [[buffer(0)]], const device b
   const uint r = tg.y;
   const gx_row row = rows[r];
   if (row.pos < TOPK) return; // every visible key is kept: the top-k lists them without scores
+#ifdef GX_TP_KV
+  const uint vis = gx_local_count(row.pos); // this rank's keys the row sees: slots [0, vis)
+#else
+  const uint vis = row.pos + 1;
+#endif
   const device bfloat* qr = q + ulong(r) * (IH * ID);
   for (uint i = t; i < IH * ID; i += THREADS) {
     const uint h = i / ID, c = i % ID;
@@ -554,10 +587,10 @@ kernel void gx_index_scores(const device bfloat* q [[buffer(0)]], const device b
   uint kk[BLOCK];
   for (uint b = 0; b < BLOCK; ++b) {
     kk[b] = kbase + b * THREADS;
-    kb[b] = cache + ulong(min(kk[b], row.pos)) * GX_IROW;
+    kb[b] = cache + ulong(min(kk[b], vis - 1u)) * GX_IROW;
   }
   for (uint i = 0; i < ID; ++i) {
-    for (uint b = 0; b < BLOCK; ++b) kv[b] = kk[b] <= row.pos ? gx_iget(kb[b], i) : 0.0f;
+    for (uint b = 0; b < BLOCK; ++b) kv[b] = kk[b] < vis ? gx_iget(kb[b], i) : 0.0f;
     for (uint h = 0; h < IH; ++h) {
       const float qv = qs[h * ID + i];
       for (uint b = 0; b < BLOCK; ++b) d[b][h] = fma(qv, kv[b], d[b][h]);
@@ -565,7 +598,7 @@ kernel void gx_index_scores(const device bfloat* q [[buffer(0)]], const device b
   }
   for (uint b = 0; b < BLOCK; ++b) {
     const uint k = kk[b];
-    if (k > row.pos) continue;
+    if (k >= vis) continue;
     float s = 0.0f;
     for (uint h = 0; h < IH; ++h) s = fma(ws[h], max(d[b][h] * a.key_scale, 0.0f), s);
     score[ulong(r) * a.score_stride + k] = s;
@@ -584,10 +617,14 @@ kernel void gx_index_topk(const device float* score [[buffer(0)]], device gx_row
                           uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup atomic_uint hist[2048];
-  threadgroup uint found[2];
+  threadgroup uint found[3];
   threadgroup uint sums[2][32];
   const gx_row row = rows[r];
+#ifdef GX_TP_KV
+  const uint n = gx_local_count(row.pos); // this rank's visible slots (its candidates; the merge takes the global top-k)
+#else
   const uint n = row.pos + 1;
+#endif
   device uint* out = list + row.list;
   const device float* sc = score + ulong(r) * a.score_stride;
   if (n <= TOPK) {
@@ -596,7 +633,9 @@ kernel void gx_index_topk(const device float* score [[buffer(0)]], device gx_row
     return;
   }
   // three radix passes of 11, 11 and 10 bits (four of 8 before: a read of the scores fewer), each pass's bin found
-  // by a parallel suffix sum over the bins (a thread its two, simdgroups' totals through threadgroup memory)
+  // by a parallel suffix sum over the bins (a thread its two, simdgroups' totals through threadgroup memory).
+  // A pass whose bin holds exactly the `need` keys still wanted ends the passes: every key of the bin goes, the same
+  // set (and list) the remaining passes would pick, so the selection is bit-identical with a read of the scores fewer.
   uint prefix = 0, mask = 0, need = TOPK;
   const int shifts[3] = {21, 10, 0};
   const uint widths[3] = {11, 11, 10};
@@ -621,19 +660,26 @@ kernel void gx_index_topk(const device float* score [[buffer(0)]], device gx_row
     uint before = in_sg;
     for (uint g = 0; g < sg; ++g) before += sums[0][g];
     // the bin where the count from the top first reaches `need`
-    if (before < need && before + c_hi >= need) { found[0] = hi_bin; found[1] = need - before; }
-    else if (before + c_hi < need && before + pair >= need) { found[0] = lo_bin; found[1] = need - before - c_hi; }
+    if (before < need && before + c_hi >= need) { found[0] = hi_bin; found[1] = need - before; found[2] = c_hi; }
+    else if (before + c_hi < need && before + pair >= need) { found[0] = lo_bin; found[1] = need - before - c_hi; found[2] = c_lo; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     prefix |= found[0] << shift;
     mask |= (bins - 1u) << shift;
     need = found[1];
+    const bool whole = found[2] == need; // the same in every thread (read before the barrier ahead of any rewrite)
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifndef GX_TOPK_ALL_PASSES
+    if (whole) break;
+#else
+    (void)whole;
+#endif
   }
+  // keys compare on the bits the passes fixed (all 32 after three passes; fewer when a whole bin ended them)
   // keys above the threshold all go; `need` of those equal to it, the lowest positions first
   uint gt_seen = 0, eq_seen = 0;
   for (uint base = 0; base < n; base += 1024) {
     const uint i = base + t;
-    const uint k = i < n ? gx_order(sc[i]) : 0u;
+    const uint k = i < n ? (gx_order(sc[i]) & mask) : 0u;
     const uint gt = (i < n && k > prefix) ? 1u : 0u, eq = (i < n && k == prefix) ? 1u : 0u;
     const uint gx = simd_prefix_exclusive_sum(gt), ex = simd_prefix_exclusive_sum(eq);
     if (lane == 31) sums[0][sg] = gx + gt, sums[1][sg] = ex + eq;

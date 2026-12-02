@@ -85,6 +85,7 @@ pub const glm_ax_sparse = @embedFile("glm_ax/glm_ax_sparse.metal");
 pub const glm_ax_moe = @embedFile("glm_ax/glm_ax_moe.metal");
 pub const glm_ax_dflash2 = @embedFile("glm_ax/glm_ax_dflash2.metal");
 pub const glm_ax_mpp = @embedFile("glm_ax/glm_ax_mpp.metal");
+pub const glm_ax_tp = @embedFile("glm_ax/glm_ax_tp.metal");
 pub const core_grammar_mask = @embedFile("core/grammar_mask.metal");
 pub const counter_probe = @embedFile("core/counter_probe.metal");
 

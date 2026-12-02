@@ -48,9 +48,18 @@ pub const Weights = struct {
     layers: []Layer, // the main stack's first layers, then the MTP layer when loaded
     main: usize, // main-stack layers in `layers`
     mtp: ?Mtp,
+    /// Tandem: the entries of `layers` this rank loaded (null: all); the others are undefined. `bnorm[b]`: layer b's
+    /// input norm where this rank's block ends at b (its fused add and norm); `has_embed`: the embedding loaded.
+    owned: ?std.StaticBitSet(cfg.max_layers) = null,
+    bnorm: [cfg.max_layers]?Tensor = @splat(null),
+    has_embed: bool = true,
+
+    pub fn has(w: *const Weights, i: usize) bool {
+        return if (w.owned) |o| o.isSet(i) else true;
+    }
 
     pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
-        for (w.layers) |l| if (l.ffn == .moe) {
+        for (w.layers, 0..) |l, i| if (w.has(i) and l.ffn == .moe) {
             l.ffn.moe.router.deinit();
             l.ffn.moe.bias.deinit();
         };
@@ -108,7 +117,7 @@ pub fn later(n: []const u8, _: usize) bool {
     const parts = [_][]const u8{ ".self_attn.q_a_proj.", ".self_attn.kv_a_proj_with_mqa.", ".indexer.wk.", ".indexer.weights_proj.", ".shared_experts.gate_proj.", ".shared_experts.up_proj.", ".mlp.gate_proj.", ".mlp.up_proj." };
     for (parts) |x| if (std.mem.indexOf(u8, n, x) != null) return true;
     if (tp_split) {
-        const split = [_][]const u8{ ".switch_mlp.gate_proj.", ".switch_mlp.up_proj.", ".switch_mlp.down_proj.", ".shared_experts.down_proj.", ".mlp.down_proj." };
+        const split = [_][]const u8{ ".switch_mlp.gate_proj.", ".switch_mlp.up_proj.", ".switch_mlp.down_proj.", ".shared_experts.down_proj.", ".mlp.down_proj.", ".self_attn.o_proj." };
         for (split) |x| if (std.mem.indexOf(u8, n, x) != null) return true;
     }
     return false;
@@ -279,6 +288,7 @@ fn layer(c: *ck.Checkpoint, device: mtl.Device, f: *const cfg.Config, tp: cfg.Tp
     l.input_norm = try tensor(c, p, "input_layernorm.weight", h);
     l.post_norm = try tensor(c, p, "post_attention_layernorm.weight", h);
     var xb: [4][128]u8 = undefined;
+    var ob: [128]u8 = undefined;
     const xparts = [_]Part{
         .{ .module = try name(&xb[0], a, ".q_a_proj"), .n = f.q_lora },
         .{ .module = try name(&xb[1], a, ".kv_a_proj_with_mqa"), .n = f.kv_lora + f.rope },
@@ -290,10 +300,33 @@ fn layer(c: *ck.Checkpoint, device: mtl.Device, f: *const cfg.Config, tp: cfg.Tp
         .q_b = try affine(c, a, ".q_b_proj", 1, f.heads * f.qHead(), f.q_lora),
         .embed_q = try affine(c, a, ".embed_q", f.heads, f.kv_lora, f.nope),
         .unembed = try affine(c, a, ".unembed_out", f.heads, f.v_dim, f.kv_lora),
-        .o = try affine(c, a, ".o_proj", 1, h, f.heads * f.v_dim),
+        // tensor parallel: o_proj row-parallel over this rank's heads (their input columns only)
+        .o = if (tp.on()) try columns(c, device, try name(&ob, a, ".o_proj"), 1, h, f.heads * f.v_dim, .{ tp.h0 * f.v_dim, (tp.h0 + tp.lheads) * f.v_dim }) else try affine(c, a, ".o_proj", 1, h, f.heads * f.v_dim),
         .q_norm = try tensor(c, a, ".q_a_layernorm.weight", f.q_lora),
         .kv_norm = try tensor(c, a, ".kv_a_layernorm.weight", f.kv_lora),
     };
+    if (tp.on()) {
+        // this rank's heads' unembed: heads [h0, h0 + lheads) of the stacked matrices (a view, no copy)
+        const u = &l.attn.unembed;
+        const per_head = u.n; // rows a head: v_dim
+        u.w_off += tp.h0 * per_head * (u.k / 8) * 4;
+        u.s_off += tp.h0 * per_head * (u.k / 64) * 2;
+        u.b_off += tp.h0 * per_head * (u.k / 64) * 2;
+    }
+    if (tp.on() and !tp.kv_sharded and std.c.getenv("GLM_AX_TP_HEADS") != null) {
+        // GLM_AX_TP_HEADS=1 (caches whole on both ranks): the attention itself over this rank's heads only, so
+        // q_b's rows and embed_q's matrices are views of heads [h0, h0 + lheads) too
+        const q = &l.attn.q_b;
+        const q0 = tp.h0 * f.qHead();
+        q.w_off += q0 * (q.k / 8) * 4;
+        q.s_off += q0 * (q.k / 64) * 2;
+        q.b_off += q0 * (q.k / 64) * 2;
+        q.n = tp.lheads * f.qHead();
+        const e = &l.attn.embed_q;
+        e.w_off += tp.h0 * e.n * (e.k / 8) * 4;
+        e.s_off += tp.h0 * e.n * (e.k / 64) * 2;
+        e.b_off += tp.h0 * e.n * (e.k / 64) * 2;
+    }
     if (full) {
         l.attn.indexer = .{
             .wq_b = try affine(c, a, ".indexer.wq_b", 1, f.i_heads * f.i_dim, f.q_lora),
@@ -343,26 +376,56 @@ fn layer(c: *ck.Checkpoint, device: mtl.Device, f: *const cfg.Config, tp: cfg.Tp
 
 /// The first `layers` main layers (all of them: the head and final norm too) and, with `mtp`, the MTP layer.
 /// `tp`: this rank's FFN channels (cfg.Tp; ranks 1 loads every matrix whole, as before).
-pub fn load(gpa: std.mem.Allocator, device: mtl.Device, c: *ck.Checkpoint, f: *const cfg.Config, tp: cfg.Tp, layers: usize, mtp: bool) !Weights {
+/// `tandem`: this rank's blocks only (and the embedding, the tail's norm, head and MTP layer where it runs them).
+pub fn load(gpa: std.mem.Allocator, device: mtl.Device, c: *ck.Checkpoint, f_in: *const cfg.Config, tp_in: cfg.Tp, layers: usize, mtp: bool, tandem: ?*const cfg.Tandem) !Weights {
+    // a pre-cut folder (tp_slice.json): the FFN matrices are stored at this rank's widths, its window [0, width)
+    var fs = f_in.*;
+    var tp = tp_in;
+    if (tp.presliced) {
+        fs.moe_inter = tp.moeLocal();
+        fs.dense_inter = tp.denseLocal();
+        tp.c1 = tp.moeLocal();
+        tp.c0 = 0;
+        tp.d1 = tp.denseLocal();
+        tp.d0 = 0;
+    }
+    const f = &fs;
     const h: usize = f.hidden;
-    const whole = layers == f.layers;
+    const tail = if (tandem) |t| t.rank == t.tailRank() else true;
+    const whole = layers == f.layers and tail;
+    const want_embed = if (tandem) |t| t.rank == t.embedRank() or (mtp and tail) else true;
     var w = Weights{
-        .embed = try affine(c, "model.", "embed_tokens", 1, f.vocab, h),
+        .embed = if (want_embed) try affine(c, "model.", "embed_tokens", 1, f.vocab, h) else undefined,
         .head = if (whole) try affine(c, "", "lm_head", 1, f.vocab, h) else null,
         .norm = if (whole) try tensor(c, "model.", "norm.weight", h) else null,
         .layers = try gpa.alloc(Layer, layers + @intFromBool(mtp)),
         .main = layers,
         .mtp = null,
+        .has_embed = want_embed,
     };
+    if (tandem) |t| {
+        var set = std.StaticBitSet(cfg.max_layers).empty;
+        for (0..layers) |i| if (t.owns(i)) set.set(i);
+        if (mtp) set.set(layers);
+        w.owned = set;
+        for (1..layers) |b| if (t.handsAt(b)) {
+            var pb: [64]u8 = undefined;
+            w.bnorm[b] = try tensor(c, try std.fmt.bufPrint(&pb, "model.layers.{d}.", .{b}), "input_layernorm.weight", h);
+        };
+    }
     var made: usize = 0;
     errdefer {
-        for (w.layers[0..made]) |l| if (l.ffn == .moe) {
+        for (w.layers[0..made], 0..) |l, i| if (w.has(i) and l.ffn == .moe) {
             l.ffn.moe.router.deinit();
             l.ffn.moe.bias.deinit();
         };
         gpa.free(w.layers);
     }
     for (w.layers[0..layers], 0..) |*l, i| {
+        if (!w.has(i)) {
+            made += 1;
+            continue;
+        }
         var pb: [64]u8 = undefined;
         const p = try std.fmt.bufPrint(&pb, "model.layers.{d}.", .{i});
         l.* = try layer(c, device, f, tp, p, f.full.isSet(i), f.isMoe(@intCast(i)));

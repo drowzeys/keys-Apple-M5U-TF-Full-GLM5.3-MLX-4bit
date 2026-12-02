@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const lanes = @import("lanes");
 const st = @import("state.zig");
 const fwd = @import("forward.zig");
+const tps = @import("tp_serve.zig");
 const Model = @import("model.zig").Model;
 const snapshot = @import("snapshot.zig");
 const draw = @import("draw.zig").draw;
@@ -86,6 +87,46 @@ pub const Metal = struct {
     /// prompt shares their prefix (the next turn of a conversation); any other request frees them first.
     parked: ?Parked = null,
     reused_rows: u64 = 0,
+    /// GLM_AX_STEP_MS (GLM_AX_STEPS=1, one Mac): a prompt chunk's layers run in slices of about this budget, the
+    /// lane host's decode rounds for the other streams between them; null: whole chunks a call.
+    slicer: ?fwd.Slicer = null,
+    /// The prompt chunk in mid-pass on `prompt` (one at a time: the prompt scratch holds its rows between slices).
+    partial: ?Partial = null,
+    /// A stream whose last prompt chunk a slice finished in another stream's call (a second long prompt lends its
+    /// calls to the chunk holding the prompt scratch): its rows are in, but the lane host has not been told, so it
+    /// neither decodes nor counts as decoding until its own call returns true.
+    unreported: ?*lanes.Stream = null,
+
+    /// A stream's prompt chunk [at, end) through its first `next` units: the main layers, then the MTP layer's
+    /// absorb as one more unit when `mtp`. The cache's length has not moved: a cancel drops it and the keys its
+    /// slices wrote are written again by the chunk's next pass.
+    const Partial = struct {
+        stream: *lanes.Stream,
+        cache: *st.Cache,
+        at: usize,
+        end: usize,
+        next: usize = 0,
+        mtp: bool,
+        began: i128,
+        slices: usize = 0,
+        // GLM_AX_STEP_LOG=1: each slice's units and ms
+        units: [max_slices]u8 = undefined,
+        ms: [max_slices]f32 = undefined,
+        /// The next slice, encoded while the last one ran (GLM_AX_STEP_AHEAD, on unless "0"): main layers
+        /// [next, l1) of the chunk, `k` units as the slicer chose them (one more than l1 - next when the MTP layer
+        /// follows); committed by the next call, so the GPU does not idle on its encode after the other streams' round.
+        ahead: ?Ahead = null,
+        /// GLM_AX_STEP_INFLIGHT=1: the last slice, committed and not waited for, so the other streams' round is
+        /// encoded while it runs (waited for by the next call, or before anything else touches the scratch).
+        flight: ?Flight = null,
+        /// Slices run in other streams' calls (a second long prompt lending its calls to this chunk).
+        lent: usize = 0,
+    };
+    const Ahead = struct { cb: mtl.CommandBuffer, l1: usize, k: usize };
+    const Flight = struct { cb: mtl.CommandBuffer, k: usize, t0: i128 };
+    const max_slices = 160;
+    /// Chunks of at most this many rows run whole (a short chunk's stall is already short).
+    const slice_from = 1024;
 
     const Parked = struct {
         cache: *st.Cache,
@@ -123,6 +164,7 @@ pub const Metal = struct {
 
     fn freeParked(self: *Metal) void {
         const pk = self.parked orelse return;
+        fwd.settle() catch {};
         self.parked = null;
         self.held -= st.cacheBytes(&self.model.config, pk.cache.capacity);
         pk.cache.deinit();
@@ -148,10 +190,17 @@ pub const Metal = struct {
         var scratch = try st.Scratch.init(model.device, &model.config, options.capacity, st.window_rows);
         errdefer scratch.deinit();
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = try st.Scratch.init(model.device, &model.config, options.capacity, st.prompt_rows) };
+        // tandem and tensor parallel keep whole chunks a call (their exchanges and pipeline run whole forwards)
+        if (stepsOn() and model.link == null and !model.tp.on()) if (stepMs()) |ms| {
+            out.slicer = .{ .budget_ms = ms };
+            std.log.info("glm_ax: prompt chunks over {d} rows run in layer slices of about {d:.0} ms while another stream decodes (GLM_AX_STEP_MS; 0: whole chunks), its rounds between them; next slice encoded ahead {s}, slices left in flight {s}, a stream's last {d} rows whole {s} (GLM_AX_STEP_AHEAD, GLM_AX_STEP_INFLIGHT, GLM_AX_STEP_TAIL_ROWS, GLM_AX_STEP_ADAPT)", .{ slice_from, ms, onOff(sliceAheadOn()), onOff(inflightOn()), stepTailRows(), onOff(adaptOn()) });
+        };
         return out;
     }
 
     pub fn deinit(self: *Metal) void {
+        self.clearPartial();
+        fwd.settle() catch {};
         self.freeParked();
         self.setResident(null);
         var it = self.caches.valueIterator();
@@ -193,7 +242,7 @@ pub const Metal = struct {
     pub fn facts(self: *const Metal) lanes.Model {
         // rows are independent in every kernel of a decode window, so any width to 16 gives one-row steps' bits
         const mtp = self.model.config.mtp > 0;
-        return .{ .exact_width = st.window_rows, .mtp = mtp, .speculate = mtp, .speculate_early = false, .drafts = if (mtp) @intCast(depthCap()) else 1, .max_streams = self.options.streams, .streams_exact = true, .hidden_rows = batchOn(), .plain_share = batchOn(), .batch_rows = if (batchOn()) st.window_rows else 0, .draft_confidence = if (mtp) mtpFloor() else null, .draft_probabilities = mtp and mtpFloor() != null };
+        return .{ .exact_width = st.window_rows, .mtp = mtp, .speculate = mtp, .speculate_early = false, .drafts = if (mtp) @intCast(depthCap()) else 1, .max_streams = self.options.streams, .streams_exact = true, .hidden_rows = batchOn(), .plain_share = batchOn(), .batch_rows = if (batchOn()) st.window_rows else 0, .plain_streams = plainStreams(), .draft_confidence = if (mtp) mtpFloor() else null, .draft_probabilities = mtp and mtpFloor() != null };
     }
 
     pub fn backend(self: *Metal) be.Backend {
@@ -215,6 +264,13 @@ pub const Metal = struct {
     }
 
     /// The tapped rows' place for a pass starting at `start` (null: no drafter, or the cache has none).
+    /// GLM_AX_PLAIN_STREAMS (with GLM_AX_BATCH: default 6, measured: MTP still wins at 4 lanes; 0 off): a shared round of this many streams or more
+    /// drafts none, so batched lanes run plain rows and a lone stream keeps its MTP drafts
+    fn plainStreams() u32 {
+        if (std.c.getenv("GLM_AX_PLAIN_STREAMS")) |v| return std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        return if (batchOn()) 6 else 0;
+    }
+
     fn batchOn() bool {
         const v = std.c.getenv("GLM_AX_BATCH") orelse return false;
         return v[0] == '1';
@@ -312,12 +368,18 @@ pub const Metal = struct {
     }
 
     fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
+        // tandem (two Macs, layer blocks): the chunks cut as below, two in flight through the pipeline
+        if (self.model.link != null and @import("tandem.zig").overlapOn()) return self.feedTandem(cache, ids, stream);
         const c = &self.model.config;
         const base = cache.len;
         const total = base + ids.len;
+        // GLM_AX_SHORT_ROWS: a short prompt in decode windows on the decode scratch (the prompt scratch untouched)
+        const short = self.shortPrompt(total);
+        if (!short) self.settlePartial(); // the prompt scratch is this pass's from here
         var at: usize = 0;
         while (at < ids.len) {
             var end = chunkEnd(base + at, total) - base;
+            if (short) end = @min(end, at + st.window_rows);
             if (stream) |sm| {
                 if (sm.isCancelled()) return error.Cancelled;
                 for (sm.chunks) |x| if (x > base + at and x < base + end) {
@@ -332,7 +394,9 @@ pub const Metal = struct {
             const trace = std.c.getenv("GLM_AX_TRACE") != null;
             var t0: std.c.timespec = undefined;
             if (trace) _ = std.c.clock_gettime(.MONOTONIC, &t0);
+            const tw = now();
             try fwd.run(self.model, s, cache, ids[at..end], .{ .hidden = .{ .buf = s.hid }, .taps = self.tapsAt(cache, cache.len) });
+            if (self.slicer) |*z| if (n > slice_from) z.observe(n, self.model.weights.main, 1e3 * secs(tw, now()));
             if (trace) {
                 var t1: std.c.timespec = undefined;
                 _ = std.c.clock_gettime(.MONOTONIC, &t1);
@@ -342,11 +406,47 @@ pub const Metal = struct {
             cache.len += n;
             const last: [*]const u8 = s.hid.contents() + (n - 1) * c.hidden * 2;
             @memcpy(cache.hidden.contents()[0 .. c.hidden * 2], last[0 .. c.hidden * 2]);
+            tps.copied(cache.hidden, 0, s.hid, (n - 1) * c.hidden * 2, c.hidden * 2);
             const known = if (end < ids.len) n else n - 1; // rows whose next token is in ids
-            if (c.mtp > 0 and known > 0) try fwd.mtp(self.model, s, cache, .{ .buf = s.hid }, ids[at + 1 .. at + 1 + known], start);
+            if (c.mtp > 0 and known > 0) try self.promptMtp(s, cache, ids[at + 1 .. at + 1 + known], start);
             if (stream) |sm| lanes.prefill_widths.completed(self.gpa, sm, end - at);
             at = end;
             if (stream) |sm| if (std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(cache.len)) != null) if (sm.reuse.hook) |k| k.at(k.ptr, sm, @intCast(cache.len));
+        }
+    }
+
+    /// `feed` on a tandem pair: the same chunk ends (chunkEnd, the stream's chunks and marks), the chunks pipelined
+    /// (tandem.feed: chunk k + 1 on this Mac while chunk k runs on the other), each one's MTP rows absorbed on the
+    /// tail's Mac; the bookkeeping after.
+    fn feedTandem(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
+        const c = &self.model.config;
+        const base = cache.len;
+        const total = base + ids.len;
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(self.gpa);
+        var at: usize = 0;
+        while (at < ids.len) {
+            var end = chunkEnd(base + at, total) - base;
+            if (stream) |sm| {
+                for (sm.chunks) |x| if (x > base + at and x < base + end) {
+                    end = x - base;
+                };
+                for (sm.reuse.marks) |x| if (x > base + at and x < base + end) {
+                    end = x - base;
+                };
+            }
+            try ends.append(self.gpa, end);
+            at = end;
+        }
+        if (stream) |sm| if (sm.isCancelled()) return error.Cancelled;
+        try @import("tandem.zig").feed(self.model, &self.prompt, &self.scratch, cache, ids, ends.items, c.mtp > 0, true);
+        cache.len += ids.len;
+        if (stream) |sm| {
+            var prev: usize = 0;
+            for (ends.items) |end| {
+                lanes.prefill_widths.completed(self.gpa, sm, end - prev);
+                prev = end;
+            }
         }
     }
 
@@ -359,6 +459,9 @@ pub const Metal = struct {
 
     /// A stream's caches freed after a failed prompt pass (not parked: its rows may be partial).
     fn dropStream(self: *Metal, stream: *lanes.Stream) void {
+        self.dropPartial(stream);
+        fwd.settle() catch {}; // an MTP pass in flight may write the caches freed here
+        if (self.unreported == stream) self.unreported = null;
         const entry = self.caches.fetchRemove(stream) orelse return;
         if (self.taps.fetchRemove(entry.value)) |e| e.value.deinit();
         self.held -= st.cacheBytes(&self.model.config, entry.value.capacity);
@@ -369,16 +472,35 @@ pub const Metal = struct {
 
     /// GLM_AX_STEPS=1 (opt-in until measured): one prompt chunk a call, so the lane host runs decode rounds for the other
     /// streams between them (--decode-share, SRPT); the first call sets the stream's caches up as prefillFn does.
+    /// With GLM_AX_STEP_MS (one Mac), a chunk of more than slice_from rows while another stream decodes goes in layer
+    /// slices of about that budget, a slice a call (false until its last); the rows are the unsliced chunk's bits.
+    /// GLM_AX_STEP_ADAPT (on unless "0"): a stream with GLM_AX_STEP_TAIL_ROWS (8192) rows or fewer left runs its chunk
+    /// whole (its first token is near: one stall for the decoders rather than a slice's overhead each).
+    /// GLM_AX_SHORT_ROWS (off): a prompt of that many rows or fewer goes whole in one call, in decode windows.
     fn prefillStepFn(ptr: *anyopaque, stream: *lanes.Stream, max_rows: u32) !bool {
         const self = cast(ptr);
         const cache = self.caches.get(stream) orelse try self.setupPrefill(stream);
         const ids = stream.prompt();
         if (stream.isCancelled()) {
+            self.dropPartial(stream);
             stream.keepInterruptedPrefill(@intCast(cache.len));
             return error.Cancelled;
         }
-        if (cache.len >= ids.len) return true;
+        if (cache.len >= ids.len) {
+            if (self.unreported == stream) self.unreported = null; // told now
+            return true;
+        }
         self.dropAhead();
+        if (self.partial) |p| if (p.stream == stream) return self.slice(false);
+        if (self.shortPrompt(ids.len)) {
+            // the whole prompt in decode windows on the decode scratch (any sliced chunk keeps the prompt scratch)
+            self.feed(cache, ids[cache.len..], stream) catch |err| {
+                if (err == error.Cancelled) stream.keepInterruptedPrefill(@intCast(cache.len));
+                return err;
+            };
+            stream.fill_at.store(@intCast(ids.len), .release);
+            return true;
+        }
         const c = &self.model.config;
         const at = cache.len;
         // a cap keeps the chunk grid: the step ends at the next multiple of the cap's rows (bit-identical rows)
@@ -391,17 +513,286 @@ pub const Metal = struct {
             end = x;
         };
         const n = end - at;
+        const known = if (end < ids.len) n else n - 1;
+        if (self.partial) |p| if (n > st.window_rows) {
+            // another stream's chunk holds the prompt scratch in mid-pass: this call runs its next slice (or the
+            // rest, when nobody decodes), and this stream's chunk waits for the scratch
+            if (!p.stream.isCancelled()) {
+                self.lend();
+                return false;
+            }
+            self.clearPartial();
+        };
+        if (self.slicer != null and n > slice_from and self.othersDecoding(stream)) {
+            if (tailWhole(ids.len - at)) {
+                if (stepLog()) std.log.info("glm_ax: prompt rows {d}..{d} ({d}) whole beside decoders: {d} rows of the stream's prompt left, at most {d} (GLM_AX_STEP_ADAPT)", .{ at, end, n, ids.len - at, stepTailRows() });
+            } else {
+                self.partial = .{ .stream = stream, .cache = cache, .at = at, .end = end, .mtp = c.mtp > 0 and known > 0, .began = now() };
+                return self.slice(false);
+            }
+        }
         const sc = if (n > st.window_rows) &self.prompt else &self.scratch;
+        const tw = now();
         try fwd.run(self.model, sc, cache, ids[at..end], .{ .hidden = .{ .buf = sc.hid }, .taps = self.tapsAt(cache, cache.len) });
         cache.len += n;
         const last: [*]const u8 = sc.hid.contents() + (n - 1) * c.hidden * 2;
         @memcpy(cache.hidden.contents()[0 .. c.hidden * 2], last[0 .. c.hidden * 2]);
-        const known = if (end < ids.len) n else n - 1;
-        if (c.mtp > 0 and known > 0) try fwd.mtp(self.model, sc, cache, .{ .buf = sc.hid }, ids[at + 1 .. at + 1 + known], at);
+        tps.copied(cache.hidden, 0, sc.hid, (n - 1) * c.hidden * 2, c.hidden * 2);
+        const with_mtp = c.mtp > 0 and known > 0;
+        if (with_mtp) try self.promptMtp(sc, cache, ids[at + 1 .. at + 1 + known], at);
+        // the MTP layer's unit counted only when its pass was waited for here
+        if (self.slicer) |*z| if (n > slice_from) z.observe(n, self.model.weights.main + @intFromBool(with_mtp and !deferMtp()), 1e3 * secs(tw, now()));
         lanes.prefill_widths.completed(self.gpa, stream, n);
         stream.fill_at.store(@intCast(end), .release);
         if (std.mem.indexOfScalar(u32, stream.reuse.marks, @intCast(end)) != null) if (stream.reuse.hook) |k| k.at(k.ptr, stream, @intCast(end));
         return end == ids.len;
+    }
+
+    /// A prompt chunk's MTP pass: left in flight (forward.mtpAsync) unless GLM_AX_MTP_WAIT=1, so the call returns, and
+    /// the first token is drawn, while it runs; the next forward waits for it. The same kernels and data either way.
+    fn promptMtp(self: *Metal, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, start: usize) !void {
+        if (deferMtp()) return fwd.mtpAsync(self.model, s, cache, .{ .buf = s.hid }, tokens, start);
+        return fwd.mtp(self.model, s, cache, .{ .buf = s.hid }, tokens, start);
+    }
+
+    fn deferMtp() bool {
+        const v = std.c.getenv("GLM_AX_MTP_WAIT") orelse return true;
+        return v[0] != '1';
+    }
+
+    /// GLM_AX_SHORT_ROWS=N (off by default): a prompt of N rows or fewer runs in decode windows of up to window_rows
+    /// rows on the decode scratch (the decode kernels, not the prompt GEMMs: not the prompt path's bits, a stated
+    /// tolerance), one Mac only.
+    fn shortPrompt(self: *const Metal, rows: usize) bool {
+        if (self.model.link != null or self.model.tp.on()) return false;
+        const v = std.c.getenv("GLM_AX_SHORT_ROWS") orelse return false;
+        const most = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return false;
+        return rows <= most;
+    }
+
+    /// GLM_AX_STEP_MS (ms, default 600): a prompt slice's wall-time budget; 0 (null here): whole chunks a call.
+    fn stepMs() ?f64 {
+        const v = std.c.getenv("GLM_AX_STEP_MS") orelse return 600;
+        const f = std.fmt.parseFloat(f64, std.mem.span(v)) catch return 600;
+        return if (f > 0) f else null;
+    }
+
+    fn stepLog() bool {
+        const v = std.c.getenv("GLM_AX_STEP_LOG") orelse return false;
+        return v[0] == '1';
+    }
+
+    fn sliceAheadOn() bool {
+        const v = std.c.getenv("GLM_AX_STEP_AHEAD") orelse return true;
+        return v[0] != '0';
+    }
+
+    fn inflightOn() bool {
+        const v = std.c.getenv("GLM_AX_STEP_INFLIGHT") orelse return false;
+        return v[0] == '1';
+    }
+
+    fn adaptOn() bool {
+        const v = std.c.getenv("GLM_AX_STEP_ADAPT") orelse return true;
+        return v[0] != '0';
+    }
+
+    /// GLM_AX_STEP_TAIL_ROWS (default 8192, a chunk): with GLM_AX_STEP_ADAPT, a stream this close to its prompt's end
+    /// runs its chunk whole.
+    fn stepTailRows() usize {
+        const v = std.c.getenv("GLM_AX_STEP_TAIL_ROWS") orelse return 8192;
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8192;
+    }
+
+    fn tailWhole(left: usize) bool {
+        return adaptOn() and left <= stepTailRows();
+    }
+
+    fn onOff(on: bool) []const u8 {
+        return if (on) "on" else "off";
+    }
+
+    /// Whether a stream other than `stream` has its prompt in and decodes (or is about to) between prompt calls; a
+    /// stream whose prompt a lent slice finished decodes only once its own call has told the lane host.
+    fn othersDecoding(self: *Metal, stream: *lanes.Stream) bool {
+        var it = self.caches.iterator();
+        while (it.next()) |e| if (e.key_ptr.* != stream and e.key_ptr.* != self.unreported and e.value_ptr.*.len >= e.key_ptr.*.prompt().len) return true;
+        return false;
+    }
+
+    /// Another stream's call runs a slice of the partial chunk (the prompt scratch is the chunk's until its end). The
+    /// rows are the chunk's stream's (its prefill widths, fill_at and marks, as its own call would set them); the
+    /// calling stream reports no rows of its own.
+    fn lend(self: *Metal) void {
+        const owner = self.partial.?.stream;
+        self.partial.?.lent += 1;
+        const done = self.slice(false) catch |err| {
+            std.log.warn("glm_ax: a sliced prompt chunk failed ({s}); its stream runs the chunk again", .{@errorName(err)});
+            return;
+        };
+        if (done) self.unreported = owner;
+    }
+
+    fn sliceOut(self: *Metal, p: *const Partial) fwd.Out {
+        return .{ .hidden = .{ .buf = self.prompt.hid }, .taps = self.tapsAt(p.cache, p.at) };
+    }
+
+    fn noteSlice(p: *Partial, k: usize, ms: f64) void {
+        if (p.slices < max_slices) {
+            p.units[p.slices] = @intCast(@min(k, 255));
+            p.ms[p.slices] = @floatCast(ms);
+        }
+        p.slices += 1;
+    }
+
+    /// The slice the last call left in flight (GLM_AX_STEP_INFLIGHT), waited for; the slicer learns its GPU time.
+    fn land(self: *Metal, p: *Partial) !void {
+        const f = p.flight orelse return;
+        p.flight = null;
+        try fwd.waitSlice(&self.prompt, f.cb, null);
+        const ms = 1e3 * self.prompt.last_gpu;
+        self.slicer.?.observe(p.end - p.at, f.k, ms);
+        noteSlice(p, f.k, ms);
+    }
+
+    /// The partial chunk's next slice (`rest`: every unit left, as when nobody decodes); true once the chunk's
+    /// rows are in and its stream's prompt is through, as a whole chunk's call returns. Encode-ahead
+    /// (GLM_AX_STEP_AHEAD): the slice after this one is encoded once this one is committed, while it runs, and the
+    /// next call commits it as it is; the kernels, their order and data are the unsliced chunk's either way.
+    fn slice(self: *Metal, rest: bool) !bool {
+        const p = &self.partial.?;
+        errdefer self.clearPartial(); // a failed slice leaves the cache's length where the chunk began
+        const c = &self.model.config;
+        const main = self.model.weights.main;
+        const z = &self.slicer.?;
+        const ids = p.stream.prompt();
+        const n = p.end - p.at;
+        const units = main + @intFromBool(p.mtp);
+        try self.land(p);
+        const s = &self.prompt;
+        const whole = rest or !self.othersDecoding(p.stream);
+        const left = units - p.next;
+        var k = if (whole) left else z.layers(n, left);
+        if (p.ahead) |a| {
+            if (fwd.stale(a.cb)) {
+                a.cb.release();
+                p.ahead = null;
+            } else if (!whole) k = a.k; // the slice as the slicer cut it one call ago
+        }
+        const t0 = now();
+        const top = @min(p.next + k, main); // the main layers this call runs to
+        // a committed command buffer not yet waited for: the one after it is committed first
+        var prev: ?mtl.CommandBuffer = null;
+        errdefer if (prev) |x| {
+            x.wait();
+            x.release();
+        };
+        var l0 = p.next;
+        while (l0 < top) {
+            var l1 = top;
+            var cb: mtl.CommandBuffer = undefined;
+            if (p.ahead) |a| {
+                std.debug.assert(a.l1 <= top);
+                cb = a.cb;
+                l1 = a.l1;
+                p.ahead = null;
+            } else cb = try fwd.encodeSlice(self.model, s, p.cache, ids[p.at..p.end], p.at, l0, l1, self.sliceOut(p));
+            cb.commit();
+            if (prev) |x| {
+                prev = null;
+                try fwd.waitSlice(s, x, null);
+            }
+            const last = l1 == top and !whole and top < main;
+            if (last and sliceAheadOn()) {
+                // the next slice (from layer `top` > 0: nothing written on the host) encoded while this one runs
+                const k2 = z.layers(n, units - top);
+                const l2 = @min(top + k2, main);
+                if (fwd.encodeSlice(self.model, s, p.cache, ids[p.at..p.end], p.at, top, l2, self.sliceOut(p))) |nx| {
+                    p.ahead = .{ .cb = nx, .l1 = l2, .k = k2 };
+                } else |_| {}
+            }
+            if (last and inflightOn()) {
+                // left running: the other streams' round is encoded meanwhile; the next call (or anything that
+                // needs the prompt scratch) waits for it
+                p.flight = .{ .cb = cb, .k = top - p.next, .t0 = t0 };
+                p.next = top;
+                return false;
+            }
+            prev = cb;
+            l0 = l1;
+        }
+        if (prev) |x| {
+            prev = null;
+            try fwd.waitSlice(s, x, null);
+        }
+        var ran = top - p.next;
+        var timed = ran;
+        if (p.next < main and top == main) {
+            const lastrow: [*]const u8 = s.hid.contents() + (n - 1) * c.hidden * 2;
+            @memcpy(p.cache.hidden.contents()[0 .. c.hidden * 2], lastrow[0 .. c.hidden * 2]);
+            tps.copied(p.cache.hidden, 0, s.hid, (n - 1) * c.hidden * 2, c.hidden * 2);
+        }
+        if (p.mtp and p.next + k > main) {
+            const known = if (p.end < ids.len) n else n - 1;
+            try self.promptMtp(s, p.cache, ids[p.at + 1 .. p.at + 1 + known], p.at);
+            ran += 1;
+            if (!deferMtp()) timed += 1;
+        }
+        const ms = 1e3 * secs(t0, now());
+        z.observe(n, timed, ms);
+        noteSlice(p, ran, ms);
+        p.next += ran;
+        if (p.next < units) return false;
+        // the chunk's rows are in: what a whole chunk's call does after its pass
+        const stream = p.stream;
+        const cache = p.cache;
+        const end = p.end;
+        cache.len += n;
+        if (stepLog()) self.logSlices(p);
+        self.clearPartial();
+        lanes.prefill_widths.completed(self.gpa, stream, n);
+        stream.fill_at.store(@intCast(end), .release);
+        if (std.mem.indexOfScalar(u32, stream.reuse.marks, @intCast(end)) != null) if (stream.reuse.hook) |hk| hk.at(hk.ptr, stream, @intCast(end));
+        return end == ids.len;
+    }
+
+    fn logSlices(self: *Metal, p: *const Partial) void {
+        _ = self;
+        var line: [2048]u8 = undefined;
+        var at: usize = 0;
+        for (0..@min(p.slices, max_slices)) |i| at += (std.fmt.bufPrint(line[at..], " {d}:{d:.0}", .{ p.units[i], p.ms[i] }) catch break).len;
+        std.log.info("glm_ax: prompt rows {d}..{d} ({d}) in {d} slices ({d} in other streams' calls) over {d:.0} ms wall, units:ms{s}", .{ p.at, p.end, p.end - p.at, p.slices, p.lent, 1e3 * secs(p.began, now()), line[0..at] });
+    }
+
+    /// The partial chunk dropped: a slice left in flight waited for, the one encoded ahead given up (never committed).
+    fn clearPartial(self: *Metal) void {
+        if (self.partial) |*p| {
+            if (p.flight) |f| {
+                f.cb.wait();
+                f.cb.release();
+            }
+            if (p.ahead) |a| a.cb.release();
+        }
+        self.partial = null;
+    }
+
+    /// The partial chunk run to its end now (a whole pass is about to use the prompt scratch); a cancelled stream's
+    /// is dropped. A failure drops it too: its stream runs the chunk again from its first layer.
+    fn settlePartial(self: *Metal) void {
+        const p = self.partial orelse return;
+        if (p.stream.isCancelled()) {
+            self.clearPartial();
+            return;
+        }
+        _ = self.slice(true) catch |err| {
+            std.log.warn("glm_ax: a sliced prompt chunk failed ({s}); its stream runs the chunk again", .{@errorName(err)});
+            self.clearPartial();
+        };
+    }
+
+    /// `stream`'s partial chunk dropped (a cancel or a release in mid-chunk).
+    fn dropPartial(self: *Metal, stream: *lanes.Stream) void {
+        if (self.partial) |p| if (p.stream == stream) self.clearPartial();
     }
 
     fn stepsOn() bool { // opt-in until measured: GLM_AX_STEPS=1
@@ -485,7 +876,7 @@ pub const Metal = struct {
         errdefer if (self.taps.fetchRemove(cache)) |e| e.value.deinit();
         stream.cached = 0;
         if (stream.reuse.saved) |saved| { // a kept state of this prompt's prefix: the pass starts there
-            const snap: *const snapshot.Snap = @ptrCast(@alignCast(saved));
+            const snap: *snapshot.Snap = @ptrCast(@alignCast(saved));
             if (snap.at < ids.len) {
                 if (snapshot.restore(self.model.queue, &self.model.config, snap, cache)) stream.cached = snap.at else |_| stream.reuse_failed = true;
             } else stream.reuse_failed = true;
@@ -791,6 +1182,7 @@ pub const Metal = struct {
                 if (floor) |f| if (run < f) break;
                 pos += 1;
                 @memcpy(s.chain.contents()[0 .. c.hidden * 2], (s.hid.contents() + (if (k == 0) kept - 1 else 0) * c.hidden * 2)[0 .. c.hidden * 2]);
+                tps.copied(s.chain, 0, s.hid, (if (k == 0) kept - 1 else 0) * c.hidden * 2, c.hidden * 2);
                 try fwd.mtp(self.model, s, cache, .{ .buf = s.chain }, &.{d}, pos);
                 cache.prof.draft_gpu += s.last_gpu;
             }
@@ -829,6 +1221,9 @@ pub const Metal = struct {
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {
         const self = cast(ptr);
         self.dropAhead();
+        self.dropPartial(stream);
+        fwd.settle() catch {}; // an MTP pass in flight may write the caches freed (or parked) here
+        if (self.unreported == stream) self.unreported = null;
         if (self.caches.fetchRemove(stream)) |entry| {
             const cc = entry.value;
             if (cc.drafted > 0) std.log.info("glm_ax: request done at {d} tokens: drafts accepted {d} of {d} ({d:.1}%)", .{ cc.len, cc.accepted, cc.drafted, 100.0 * @as(f64, @floatFromInt(cc.accepted)) / @as(f64, @floatFromInt(cc.drafted)) });
@@ -870,6 +1265,7 @@ pub const Metal = struct {
         const self = cast(ptr);
         const cache = try self.cacheOf(@ptrCast(@alignCast(owner orelse return error.NoStream)));
         if (cache.len != at) return error.SnapshotOutOfStep;
+        try fwd.settle(); // the chunk's MTP pass, left in flight, writes the MTP layer's rows being copied
         const snap = try self.gpa.create(snapshot.Snap);
         errdefer self.gpa.destroy(snap);
         var t0: std.c.timespec = undefined;

@@ -13,3 +13,6 @@ pub const draw = @import("draw.zig");
 pub const dflash2 = @import("dflash2.zig");
 pub const dspark = @import("dspark.zig");
 pub const tp = @import("tp.zig");
+pub const tp_mcdma = @import("tp_mcdma.zig");
+pub const tp_serve = @import("tp_serve.zig");
+pub const tandem = @import("tandem.zig");

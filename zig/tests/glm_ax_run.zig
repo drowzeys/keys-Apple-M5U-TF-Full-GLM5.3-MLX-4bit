@@ -15,7 +15,15 @@ const usage =
     \\GLM_CONTEXT (8192), GLM_CHUNK (prompt rows a forward, 2048), GLM_MTP=1 (load the MTP layer), GLM_PROFILE=1
     \\(a command buffer a stage: GPU ms by stage), GLM_DUMP=FILE (the last chunk's fp32 residual rows after the
     \\loaded layers), GLM_REPEAT (runs, 1), GLM_FORCED=1 (prompt rows 16 at a time, each row's pick against the next
-    \\token), GLM_EFFORT (the system line's reasoning effort, Low)
+    \\token), GLM_EFFORT (the system line's reasoning effort, Low), GLM_SLICE_LAYERS=N (each prompt chunk's layers N
+    \\at a time, a command buffer a slice: the serve's GLM_AX_STEP_MS slicing, its bits checked against unsliced runs),
+    \\GLM_AX_STEP_MS=ms (the slices sized adaptively to that budget as the serve does), GLM_SLICE_DECODE=1 (with either:
+    \\a one-row decode of another cache on the decode scratch between slices, as the serve's rounds), GLM_SLICE_TRACE=1 (each slice's ms),
+    \\GLM_SLICE_AHEAD=1 (each next slice encoded while the slice before it runs, committed after the side decode: the
+    \\serve's GLM_AX_STEP_AHEAD), GLM_DUMP_ROWS=N (GLM_DUMP: only the last chunk's last N rows), GLM_FIRST=N (the
+    \\serve's time to a first token, N runs: the chunks, with GLM_MTP=1 each chunk's MTP pass, the last one left in
+    \\flight unless GLM_AX_MTP_WAIT=1, then the greedy pick; GLM_AX_SHORT_ROWS=R: a prompt of R rows or fewer in
+    \\16-row decode windows on the decode scratch, as the serve's switch)
 ;
 
 fn env(name: [:0]const u8, default: u64) u64 {
@@ -80,6 +88,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("context {d}, caches {d:.2} GiB, Metal allocated {d:.2} GiB\n", .{ context, @as(f64, @floatFromInt(g.state.cacheBytes(c, context))) / (1 << 30), @as(f64, @floatFromInt(m.device.allocated())) / (1 << 30) });
     for (prompts.items, argv[2..]) |prompt, file| {
         std.debug.print("== {s}: {d} prompt tokens\n", .{ file, prompt.len });
+        if (env("GLM_FIRST", 0) > 0) {
+            try first(m, io, &scratch, &big, &cache, prompt, @intCast(env("GLM_FIRST", 0)));
+            continue;
+        }
         for (0..env("GLM_REPEAT", 1)) |_| try once(m, io, &t, &scratch, &big, &cache, prompt, max);
     }
 }
@@ -101,11 +113,66 @@ fn once(m: *g.Model, io: std.Io, t: *const tok.Tokenizer, scratch: *g.state.Scra
     var at: usize = 0;
     var last_n: usize = 0;
     var last_s: *g.state.Scratch = scratch;
+    // GLM_SLICE_LAYERS / GLM_AX_STEP_MS: prompt chunks in layer slices (forward.runSlice), as the serve's steps run them
+    const slice_layers: usize = @intCast(env("GLM_SLICE_LAYERS", 0));
+    const step_ms: f64 = if (platform.c.getenv("GLM_AX_STEP_MS")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 0 else 0;
+    const sliced = !forced and !profiling and (slice_layers > 0 or step_ms > 0);
+    var slicer: g.forward.Slicer = .{ .budget_ms = step_ms };
+    const side_decode = sliced and env("GLM_SLICE_DECODE", 0) != 0;
+    const slice_ahead = sliced and env("GLM_SLICE_AHEAD", 0) != 0;
+    var side: ?g.state.Cache = null;
+    defer if (side) |*x| x.deinit();
+    var side_next: u32 = 0;
+    var side_steps: usize = 0;
+    if (side_decode) {
+        // another stream's cache, decoding a row between slices on the decode scratch (its first 16 rows the prompt's)
+        side = try g.state.Cache.init(m.device, c, 1024);
+        const lead = @min(prompt.len, g.state.window_rows);
+        try g.forward.run(m, scratch, &side.?, prompt[0..lead], .{ .head = head });
+        side.?.len = lead;
+        side_next = if (head) argmax(side.?.logits.slice(u16, c.vocab)) else prompt[0];
+    }
     while (at < prompt.len) {
         const n = @min(chunk, prompt.len - at);
         const s = if (n > g.state.window_rows) big else scratch;
         const tc = std.Io.Timestamp.now(io, .awake);
-        try g.forward.run(m, s, cache, prompt[at .. at + n], .{ .all = forced, .head = head, .hidden = if (head) .{ .buf = s.hid } else null, .profile = if (profiling) &pprof else null });
+        if (sliced and n > g.state.window_rows) {
+            const nl = m.weights.main;
+            var l0: usize = 0;
+            var slices: usize = 0;
+            const sout: g.forward.Out = .{ .head = head, .hidden = if (head) .{ .buf = s.hid } else null };
+            // GLM_SLICE_AHEAD=1: the next slice encoded while this one runs (forward.encodeSlice), committed after
+            // the side decode, as the serve's encode-ahead
+            var ahead: ?struct { cb: mtl.CommandBuffer, l1: usize } = null;
+            while (l0 < nl) {
+                var k = if (slice_layers > 0) @min(slice_layers, nl - l0) else slicer.layers(n, nl - l0);
+                const ts = std.Io.Timestamp.now(io, .awake);
+                const cb = if (ahead) |ah| blk: {
+                    k = ah.l1 - l0;
+                    ahead = null;
+                    break :blk ah.cb;
+                } else try g.forward.encodeSlice(m, s, cache, prompt[at .. at + n], at, l0, l0 + k, sout);
+                cb.commit();
+                if (slice_ahead and l0 + k < nl) {
+                    const k2 = if (slice_layers > 0) @min(slice_layers, nl - l0 - k) else slicer.layers(n, nl - l0 - k);
+                    ahead = .{ .cb = try g.forward.encodeSlice(m, s, cache, prompt[at .. at + n], at, l0 + k, l0 + k + k2, sout), .l1 = l0 + k + k2 };
+                }
+                try g.forward.waitSlice(s, cb, null);
+                const ms = 1000 * seconds(io, ts);
+                slicer.observe(n, k, ms);
+                if (platform.c.getenv("GLM_SLICE_TRACE") != null) std.debug.print("  slice layers {d}..{d} of rows {d}..{d}: {d:.1} ms\n", .{ l0, l0 + k, at, at + n, ms });
+                l0 += k;
+                slices += 1;
+                if (side) |*sc| if (l0 < nl) {
+                    if (sc.len + 1 >= sc.capacity) sc.len = g.state.window_rows;
+                    try g.forward.run(m, scratch, sc, &.{side_next}, .{ .head = head });
+                    sc.len += 1;
+                    side_next = if (head) argmax(sc.logits.slice(u16, c.vocab)) else prompt[0];
+                    side_steps += 1;
+                };
+            }
+            if (platform.c.getenv("GLM_SLICE_TRACE") != null) std.debug.print("chunk at {d}: {d} slices\n", .{ at, slices });
+        } else try g.forward.run(m, s, cache, prompt[at .. at + n], .{ .all = forced, .head = head, .hidden = if (head) .{ .buf = s.hid } else null, .profile = if (profiling) &pprof else null });
         if (platform.c.getenv("GLM_CHUNK_TRACE") != null) {
             const dt = seconds(io, tc);
             std.debug.print("chunk at {d}: {d} rows in {d:.1} ms = {d:.0} tok/s (GPU {d:.1} ms)\n", .{ at, n, 1000 * dt, @as(f64, @floatFromInt(n)) / dt, 1000 * s.last_gpu });
@@ -126,6 +193,7 @@ fn once(m: *g.Model, io: std.Io, t: *const tok.Tokenizer, scratch: *g.state.Scra
     }
     const t_prompt = seconds(io, t0);
     std.debug.print("prompt: {d} tokens in {d:.3} s = {d:.1} tok/s", .{ prompt.len, t_prompt, @as(f64, @floatFromInt(prompt.len)) / t_prompt });
+    if (sliced) std.debug.print(" (layer slices: {s} {d}, {d} side decode rows between them, encode-ahead {s})", .{ if (slice_layers > 0) "layers" else "ms", if (slice_layers > 0) @as(f64, @floatFromInt(slice_layers)) else step_ms, side_steps, if (slice_ahead) "on" else "off" });
     if (forced) std.debug.print(", next-token agreement {d}/{d}", .{ agree, prompt.len - 1 });
     std.debug.print("\n", .{});
     if (profiling) report("prompt", &pprof, prompt.len);
@@ -136,9 +204,11 @@ fn once(m: *g.Model, io: std.Io, t: *const tok.Tokenizer, scratch: *g.state.Scra
         std.debug.print("dumped {d} rows' top-1 to {s}\n", .{ top_n, std.mem.span(path) });
     }
     if (platform.c.getenv("GLM_DUMP")) |path| {
-        const bytes = last_s.resid.contents()[0 .. last_n * c.hidden * 4];
+        // GLM_DUMP_ROWS=N: the last N rows only (two runs whose last chunks differ in width compared row for row)
+        const keep: usize = @min(last_n, @as(usize, @intCast(env("GLM_DUMP_ROWS", last_n))));
+        const bytes = last_s.resid.contents()[(last_n - keep) * c.hidden * 4 .. last_n * c.hidden * 4];
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = std.mem.span(path), .data = bytes });
-        std.debug.print("dumped {d} rows of fp32 residual to {s}\n", .{ last_n, std.mem.span(path) });
+        std.debug.print("dumped {d} rows of fp32 residual to {s}\n", .{ keep, std.mem.span(path) });
     }
     if (platform.c.getenv("GLM_PROBE")) |path| {
         if (platform.c.getenv("GLM_PROBE_DEBUG") != null) {
@@ -210,7 +280,7 @@ fn once(m: *g.Model, io: std.Io, t: *const tok.Tokenizer, scratch: *g.state.Scra
     while (reply.items.len < max) {
         var done = false;
         for (c.eos[0..c.eos_n]) |e| done = done or e == next;
-        if (done) break;
+        if (done and platform.c.getenv("GLM_NO_EOS") == null) break;
         try g.forward.run(m, scratch, cache, &.{next}, .{ .profile = if (profiling) &dprof else null });
         cache.len += 1;
         next = argmax(cache.logits.slice(u16, c.vocab));
@@ -252,6 +322,49 @@ fn once(m: *g.Model, io: std.Io, t: *const tok.Tokenizer, scratch: *g.state.Scra
     std.debug.print("ids:", .{});
     for (reply.items) |id| std.debug.print(" {d}", .{id});
     std.debug.print("\ntext: {s}\n", .{try t.decode(a, reply.items, false)});
+}
+
+/// GLM_FIRST=N: a prompt to its first token as the serve's prefill call does it, N runs: the chunks (prompt_rows wide;
+/// GLM_AX_SHORT_ROWS=R: a prompt of R rows or fewer in decode windows of 16 rows on the decode scratch), each one's
+/// MTP pass when the checkpoint has the layer (GLM_MTP=1: the last chunk's left in flight, forward.mtpAsync, unless
+/// GLM_AX_MTP_WAIT=1), the greedy pick from the last row's logits; then the pass in flight waited for.
+fn first(m: *g.Model, io: std.Io, scratch: *g.state.Scratch, big: *g.state.Scratch, cache: *g.state.Cache, prompt: []const u32, reps: usize) !void {
+    const c = &m.config;
+    if (m.weights.head == null) return error.GlmFirstNeedsHead;
+    const short_rows: usize = @intCast(env("GLM_AX_SHORT_ROWS", 0));
+    const short = short_rows > 0 and prompt.len <= short_rows;
+    const width: usize = if (short) g.state.window_rows else g.state.prompt_rows;
+    const with_mtp = m.weights.mtp != null and c.mtp > 0;
+    const wait_mtp = if (platform.c.getenv("GLM_AX_MTP_WAIT")) |v| v[0] == '1' else false;
+    var times: [64]f64 = undefined;
+    const runs = @min(reps, times.len);
+    var pick: u32 = 0;
+    for (0..runs) |r| {
+        cache.len = 0;
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var at: usize = 0;
+        while (at < prompt.len) {
+            const n = @min(width, prompt.len - at);
+            const s = if (n > g.state.window_rows) big else scratch;
+            try g.forward.run(m, s, cache, prompt[at .. at + n], .{ .hidden = .{ .buf = s.hid } });
+            cache.len += n;
+            @memcpy(cache.hidden.contents()[0 .. c.hidden * 2], (s.hid.contents() + (n - 1) * c.hidden * 2)[0 .. c.hidden * 2]);
+            const known = if (at + n < prompt.len) n else n - 1;
+            if (with_mtp and known > 0) {
+                const toks = prompt[at + 1 .. at + 1 + known];
+                if (at + n == prompt.len and !wait_mtp) try g.forward.mtpAsync(m, s, cache, .{ .buf = s.hid }, toks, at) else try g.forward.mtp(m, s, cache, .{ .buf = s.hid }, toks, at);
+            }
+            at += n;
+        }
+        pick = argmax(cache.logits.slice(u16, c.vocab));
+        const ms = 1000 * seconds(io, t0);
+        try g.forward.settle();
+        const settled = 1000 * seconds(io, t0);
+        times[r] = ms;
+        std.debug.print("first token run {d}: {d:.1} ms to the pick ({d}), MTP pass done at {d:.1} ms\n", .{ r, ms, pick, settled });
+    }
+    std.mem.sort(f64, times[0..runs], {}, std.sort.asc(f64));
+    std.debug.print("first token: {d} prompt rows, best {d:.1} ms, median {d:.1} ms over {d} runs ({s}, MTP {s}), pick {d}\n", .{ prompt.len, times[0], times[runs / 2], runs, if (short) "decode windows" else "prompt chunks", if (!with_mtp) "not loaded" else if (wait_mtp) "waited" else "in flight", pick });
 }
 
 fn report(what: []const u8, p: *const g.forward.Profile, tokens: usize) void {

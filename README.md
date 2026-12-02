@@ -1,6 +1,6 @@
 # keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit
 
-Full GLM-5.3 (`glm_moe_dsa`) served on a single Apple M5 Ultra Mac by
+Full GLM-5.3 (`glm_moe_dsa`) served on one Apple M5 Ultra Mac, or tensor-parallel on two, by
 [TensorFold](https://github.com/ashhart/TensorFold), Ash Hart's Zig inference engine, straight from the
 `mlx-community/GLM-5.3-4bit` weights, with MTP speculative decoding through TensorFold's native server.
 
@@ -18,9 +18,16 @@ was adapted from, is listed in [MODIFICATIONS.md](MODIFICATIONS.md).
   needle was found in a 1,026,813-token prompt, decode 9.6 tok/s. With the bf16 cache, up to 393,216 tokens.
 - One stream at a time (`--parallel 1`) by default.
 
-**Two ways to run it:** one 512 GB Mac → [`oneshot.sh`](#one-shot) (TensorFold); two 256 GB Macs →
-[`tp2/oneshot-tp2.sh`](#two-256-gb-macs-tp2) (MLX, tensor parallel over Thunderbolt 5; release
-[tp2-v0.1.1](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/tp2-v0.1.1)).
+**Three ways to run it:**
+
+| Macs | Script | Engine | Prose, one stream | 4 streams | Prompt speed |
+|---|---|---|---|---|---|
+| 512 GB + 256 GB | [`tp2-tf/oneshot-tp2-tf.sh`](#512-gb--256-gb-macs-tp2-on-tensorfold) | TensorFold, tensor parallel | **46.6 / 48.5 tok/s** | 62.6 tok/s | 917-947 tok/s |
+| one 512 GB | [`oneshot.sh`](#one-shot) | TensorFold | 36.2 / 37.5 | see the sweep | 736-786 |
+| two 256 GB | [`tp2/oneshot-tp2.sh`](#two-256-gb-macs-tp2) | MLX, tensor parallel | 38.0 (greedy) | one request at a time | 961-968 |
+
+Prose is T=0.6 / greedy with the MTP head. The first row is the fastest recipe here; it has two presets, the MTP
+head alone and DSpark + MTP.
 
 **Abliterated weights:** add `--ablit` to either one-shot. The pack is
 [drowzeys/keys-Ablit-For-GLM-5.3-4bit-MLX](https://huggingface.co/drowzeys/keys-Ablit-For-GLM-5.3-4bit-MLX).
@@ -73,6 +80,91 @@ Safety:
 - The binary is ad-hoc signed, not notarized; the script clears the download quarantine flag
   (`xattr -dr com.apple.quarantine`) on the unpacked folder only.
 - The script uses no sudo except that one optional step.
+
+## 512 GB + 256 GB Macs (TP=2 on TensorFold)
+
+Release: **[tp2-tf-v0.1.0](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/tp2-tf-v0.1.0)**.
+
+The fastest recipe in this repository: the same `glm_ax` engine as the one-Mac build, split tensor-parallel over a
+**512 GB M5 Ultra (rank 0) and a 256 GB M5 Ultra (rank 1)** joined by Thunderbolt 5 cables. Every expert's and
+dense MLP's intermediate channels are split 1152/896 between the Macs (uneven, because the smaller Mac cannot hold
+half), the attention heads 32/32, and the KV caches are whole on both. The two partial sums of each block meet
+inside the GPU command buffer over [MCDMA](https://github.com/ashhart/MCDMA) RDMA (156 exchanges a forward). Rank 1
+stores no weights: it reads its share from the first Mac over the cables at each start.
+
+```sh
+# on the 512 GB Mac; oneshot-tp2-tf.sh is a release asset (also in tp2-tf/ of this repository)
+./oneshot-tp2-tf.sh --peer USER@SECOND_MAC --dry-run          # print every step, change nothing
+./oneshot-tp2-tf.sh --peer USER@SECOND_MAC --preset mtp       # the default: fastest prose, code, several streams
+./oneshot-tp2-tf.sh --peer USER@SECOND_MAC --preset dspark    # DSpark + MTP: fastest for one stream of edits
+./oneshot-tp2-tf.sh --peer USER@SECOND_MAC --status           # / --stop, from a second terminal
+```
+
+The script checks both Macs, finds the Thunderbolt RDMA links, installs the release bundle on both (SHA-256 pinned),
+downloads the pinned weights on the first Mac (or takes `--model DIR`), and starts both ranks under a memory guard.
+It stays in the foreground: the server stops when the script ends. Server: OpenAI-compatible
+`http://127.0.0.1:8030/v1`, model name `glm53`, 65,536 tokens of context and 4 streams by default
+(`--context`, `--parallel`).
+
+### Which preset
+
+Measured 2026-12-01 from a clean install of the release bundle on both Macs, four Thunderbolt 5 cables, stock
+weights, `glm53/bench` scripts (400-token replies, median of 3). DFlash2 is not a preset; it is shown for
+comparison (`--env GLM_AX_DFLASH2=<dir>` with `incoai/GLM-5.3-DFlash2` fine-tuned).
+
+| | `mtp` (MTP head, one draft) | `dspark` (DSpark + MTP) | DFlash2 |
+|---|---|---|---|
+| Prose, T=0.6 / greedy | **46.6 / 48.5 tok/s** | 44.4 / 46.3 | 31.8 / 33.4 |
+| Code, greedy | **50.7** | 48.7 | 43.6 |
+| Edit (a file returned with small changes), greedy | 55.0 | **68.0** | 58.6 |
+| 4 streams, total | **62.6** | 34.8 | 36.7 |
+| Prompt speed, 9.8k / 39k tokens, cold | 947 / 917 tok/s | 947 / 923 | 1,042 / 981 |
+| First token, short prompt | 0.20-0.24 s | 0.21-0.25 s | 0.22-0.29 s |
+| First token of a follow-up turn at 9.8k / 39k | **2.1 / 7.5 s** | 10.3 / 42.2 s | 9.6 / 41.6 s |
+
+- **`mtp` is the default** and the one to use for chat, code, agents and several streams.
+- **`dspark`** is worth it for one stream of edit-style output (long copied runs), where it is 24% faster. It is
+  slower on prose and code, 4 streams batch poorly, a follow-up turn processes the whole prompt again, and a
+  request that asks for logprobs fails (HTTP 500). The DSpark drafter
+  ([RedHatAI/GLM-5.3-speculator.dspark](https://huggingface.co/RedHatAI/GLM-5.3-speculator.dspark), GLM-5.3
+  License) is downloaded by the script, pinned by revision and SHA-256.
+- Drafters only propose: every token is verified by the full model.
+- Prompt speed moves a few percent from run to run (the development build, whose replies are token-identical,
+  measured 1,004-1,053 tok/s on other runs that day); the target's prompt pass is the same in all three columns.
+
+### Against one Mac
+
+- The release build's replies are token-identical to the development build's on the pair (30 of 30 replies, 1,318
+  tokens, every logprob equal), and each server is token-identical run to run.
+- Two Macs against one Mac (same build, greedy, 24 short tasks with a known answer and 6 long replies): both
+  23/24 right, the same miss; 23 of 30 replies token-identical. Over the 531 tokens before a first difference the
+  logprob gap is 0.017 nats mean, 0 median, 0.39 max. The two ranks' partial sums are added in a different order
+  than one Mac's single sum, so replies are **not** bit-identical to one Mac; sending fp32 instead of bf16
+  partials for prompt chunks gives the same gap.
+
+### Before you start
+
+- **RDMA over Thunderbolt** enabled on both Macs (macOS Recovery, Terminal: `rdma_ctl enable`, restart).
+- **GPU wired limit** raised on both: the measured runs used `iogpu.wired_limit_mb` 500000 on the 512 GB Mac and
+  249000 on the 256 GB Mac. The script never runs sudo; it prints the command and stops if a limit is lower.
+  Raising it is at your own risk (with other large programs running, macOS can stall or restart).
+- Password-less ssh from the first Mac to the second; allow the "find devices on your local network" prompt.
+- macOS 27.2.1 or later, M5-generation GPUs. Disk: about 420 GB on the first Mac, under 1 GB on the second.
+- Quit other GPU and memory-heavy apps on both Macs. After loading, the second Mac kept 52-58 GiB reclaimable in
+  these runs; its guard stops rank 1 under 42 GiB (the first Mac's under 45 GiB).
+
+### Known limits
+
+- Start takes three to five minutes (rank 1 reads about 175 GiB over the cables). If one rank exits, stop and
+  start both.
+- The saved-prompt cache is off on the pair; a follow-up turn reuses the live stream's prefix (`mtp` preset).
+- 1M context ran on the development build (a 996,153-token prompt, with the 8-bit cache and a 1344/704 split),
+  but it is not a preset of this release and was not re-run from the bundle.
+- The shard server answers on the Thunderbolt link-local addresses only and serves the model folder's files
+  without authentication; the link between the ranks is likewise unauthenticated. The HTTP port binds to
+  127.0.0.1. Do not bridge the Thunderbolt links to another network.
+- Measured on one pair of Macs with four cables; fewer cables are supported by the link library but were not
+  measured here.
 
 ## Two 256 GB Macs (TP=2)
 
@@ -173,7 +265,8 @@ request at a time.
 
 | Release | Source | What changed |
 |---|---|---|
-| [v0.3.1-glm53-reuse](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/v0.3.1-glm53-reuse) (this source) | tf48 on TensorFold v1.3.5 | follow-up turns: live prompt reuse with no copy (128k follow-up first token 1.14 s instead of 203 s), hybrid prompt chunks for prompts of 64k or more, a short request after a long one reuses the parked allocation (0.97 s -> 0.24-0.29 s), whole-context cache only when 48 GiB stays reclaimable |
+| [tp2-tf-v0.1.0](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/tp2-tf-v0.1.0) (this source) | tf54 on TensorFold v1.3.5 | two Macs (512 GB + 256 GB), tensor parallel: prose 46.6 / 48.5 tok/s, 4 streams 62.6, presets `mtp` and `dspark`; the one-Mac binary of v0.3.1 is unchanged |
+| [v0.3.1-glm53-reuse](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/v0.3.1-glm53-reuse) | tf48 on TensorFold v1.3.5 | follow-up turns: live prompt reuse with no copy (128k follow-up first token 1.14 s instead of 203 s), hybrid prompt chunks for prompts of 64k or more, a short request after a long one reuses the parked allocation (0.97 s -> 0.24-0.29 s), whole-context cache only when 48 GiB stays reclaimable |
 | [v0.3.0-glm53-1m](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/v0.3.0-glm53-1m) | tf43 on TensorFold v1.3.5 | 1M context: `max_context` 1,048,576; opt-in 8-bit KV cache (`GLM_AX_K8=1`); `GLM_AX_PROMPT_ROWS`; exact parallel-scan top-k (17% faster top-k at 78k, bit-identical); experimental batched verify and DSpark/MTP choice; `oneshot.sh` |
 | [v0.2.1-glm53-prefill](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/v0.2.1-glm53-prefill) | tf39 on TensorFold v1.3.5 | prefill update: 8192-row prompt chunks and fused gate/up/SwiGLU for the prompt's experts (TensorFold core `affine_mm.gatherGlu`): 735-784 tok/s, +4/+9/+7% over v0.2.0 at 1.3k/4.9k/19.6k. Decode level with v0.2.0. Built-in MTP default is now depth 2 with the 0.7 confidence cut |
 | [v0.2.0-glm53-prefill](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/tag/v0.2.0-glm53-prefill) | tf33 on TensorFold v1.3.5 | prefill: 4096-row prompt chunks, two-part probabilities, MetalPerformancePrimitives prompt attention; prompt processing is now flat at about 707-718 tok/s from 1.3k to 19.6k tokens. DFlash2 / DSpark / MTP confidence cut added as options |
@@ -645,7 +738,7 @@ curl -s 127.0.0.1:8020/v1/chat/completions -H 'Content-Type: application/json' \
 | `GLM_AX_LIVE_REUSE=0` | turn off live reuse of a finished stream's caches for a follow-up (on by default since v0.3.1) |
 | `GLM_AX_TAIL_ROWS`, `GLM_AX_TAIL_FROM` | hybrid prompt chunks: piece size for the last partial chunk (1024) and the prompt length from which it applies (65,536) |
 | `GLM_AX_STEPS=1` | one prompt chunk a call with shortest-remaining-first ordering; opt-in, not measured |
-| `GLM_AX_TP_RANKS=2` | **experimental**: the two-rank tensor-parallel harness (`tf-glm-ax-tp`); not used by the server presets |
+| `GLM_AX_TP_RANKS=2` | tensor parallel over two Macs, set by `tp2-tf/oneshot-tp2-tf.sh` together with `GLM_AX_TP_SETTINGS`, `GLM_AX_TP_RANK`, `GLM_AX_TP_CHANNELS` (rank 0's share of 2048 channels, 1152), `GLM_AX_TP_HEADS=1`, `GLM_AX_TP_KV=replicated`, `GLM_AX_TP_CACHE_GB` and, on rank 1, `GLM_AX_REMOTE_SHARDS` |
 | `GLM_AX_PROMPT_ROWS` | prompt chunk rows, 1024-8192 in steps of 64 (default 8192); smaller means less prompt scratch memory (2048 for 1M) |
 | `GLM_AX_BATCH=1` | **experimental**: batched verify across streams for `--parallel` > 1 (+30-39% total throughput at 4 streams in the [concurrency sweep](#concurrency-and-context-sweep); greedy output under load equal to running alone in every batched run) |
 | `GLM_AX_DUAL=1` | **experimental**, with `GLM_AX_DSPARK`: each stream's rounds use DSpark or the MTP head, whichever measures faster; exact, but slower than MTP alone on prose |
@@ -684,8 +777,8 @@ The scripts use only the Python standard library.
   128k, 21 at 256k, 9.6 at 1M with MTP, 7.4 without).
 - At 1M the first token takes about an hour.
 - Not bit-identical to MLX (summation order), see above.
-- The DFlash2 drafter path is in the code but not benchmarked for this README; the DSpark row comes from an
-  earlier build (tf32).
+- On one Mac the DFlash2 drafter path is not benchmarked for this README and the DSpark row comes from an
+  earlier build (tf32); on two Macs both are measured in the preset table above.
 - `GLM_AX_GROUPS=1` is known to give wrong output; leave it unset.
 - Only the MLX affine 4-bit (group 64) layout of `mlx-community/GLM-5.3-4bit` was tested.
 - Built and tested on an M5 Ultra only. The prompt kernels need the M5 generation's GPU tensor units.
@@ -725,4 +818,8 @@ The scripts use only the Python standard library.
   [machd](https://github.com/machddev/machd) (MIT; the `MLX_METAL_FAST_SYNCH=1` finding, no code), CPython via
   python-build-standalone, tensor parallelism after Megatron-LM (Shoeybi et al., 2019). The release bundle carries
   every component's licence (`THIRD_PARTY_NOTICES.md`, `LICENSES/components/`).
+- Two-Mac TensorFold recipe (`tp2-tf/`): [MCDMA](https://github.com/ashhart/MCDMA) by Ash Hart (Apache-2.0), the
+  RDMA link library; the release bundle carries `libmcdma-fabric.dylib` built unmodified from commit `c07ca4e2`
+  with its licence. The spin-wait's memory ordering follows the method of [MLX](https://github.com/ml-explore/mlx)'s
+  `fence.metal` (MIT; no source text). Tensor parallelism after Megatron-LM (Shoeybi et al., 2019).
 - The `merge_mtp_head.py` key names follow the `mtp.*` layout that oMLX's GLM loader also uses.

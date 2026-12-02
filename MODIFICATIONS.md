@@ -6,6 +6,7 @@ unchanged. Upstream's history is not included: each release of this repository i
 
 | Release here | Upstream base | glm_ax build |
 |---|---|---|
+| tp2-tf-v0.1.0 (two Macs) | v1.3.5 (`02b324ae`) | tf54: the two-Mac tensor-parallel server (uneven channel split, heads split, spin exchanges inside the command buffer, rank 1 follows rank 0), drafters on the pair, remote shards |
 | v0.3.1-glm53-reuse | v1.3.5 (`02b324ae`) | tf48: live prompt reuse, hybrid prompt chunks, parked-allocation reuse, 48 GiB whole-context rule; experimental two-rank tensor-parallel harness |
 | v0.3.0-glm53-1m | v1.3.5 (`02b324ae`) | tf43: `max_context` 1,048,576; 8-bit KV cache (`GLM_AX_K8`); `GLM_AX_PROMPT_ROWS`; exact parallel-scan top-k; experimental `GLM_AX_BATCH` / `GLM_AX_DUAL`; untested `GLM_AX_DECODE_NAX` |
 | v0.2.1-glm53-prefill | v1.3.5 (`02b324ae`) | tf39: 8192-row prompt chunks, fused gate/up/SwiGLU prompt experts; MTP default depth 2 + cut 0.7 |
@@ -102,3 +103,51 @@ no upstream file changed since v0.2.0.
   step, registered in `zig/build/exlr8.zig`): a tensor-parallel milestone that splits the FFN over two ranks in one
   process through an in-process pair (`GLM_AX_TP_RANKS=2`), checking both ranks hold the same bits.
 - tf48 against tf43 changes only glm_ax files and `zig/build/exlr8.zig` (the new build step); no third-party code.
+
+## tp2-tf-v0.1.0 (glm_ax tf54: tensor parallel over two Macs)
+
+New files:
+
+| Path | What it is |
+|---|---|
+| `zig/src/families/glm_ax/tp_mcdma.zig` | the pair's link over [MCDMA](https://github.com/ashhart/MCDMA)'s fabric library (loaded at run time from the settings file's `library`), with the exchange buffers the GPU kernels read |
+| `zig/src/families/glm_ax/tp_serve.zig` | the two-Mac server: rank 0 runs TensorFold's lane core and tells rank 1 of every forward, MTP pass, cache copy and hidden-row copy; rank 1 follows |
+| `zig/kernels/metal/glm_ax/glm_ax_tp.metal` | the partial sums' exchange (a spin-wait inside the command buffer on a system-coherent flag), each rank's 32 attention heads and their merge, the indexer's candidates |
+| `zig/src/families/glm_ax/tandem.zig`, `zig/tests/glm_ax_tandem.zig` | experimental: layer blocks on two ranks in one process (not used by the server) |
+| `zig/tests/gemm_bench.zig` | `tf-gemm-bench`: the prompt's product shapes on synthetic data |
+| `tp2-tf/oneshot-tp2-tf.sh`, `tp2-tf/build_bundle.sh` | the two-Mac one-shot and the script that builds its release bundle |
+| `tp2-tf/shard_srv.c` | serves the model folder's files to rank 1 over the Thunderbolt links (TCP on the link-local addresses) |
+| `tp2-tf/memguard.py` | stops a rank when its Mac runs short of reclaimable memory |
+| `glm53/bench/conc.py`, `glm53/bench/quality.py` | several streams at once; one server's replies and logprobs against another's |
+
+Changes in glm_ax files (`forward.zig`, `model.zig`, `state.zig`, `backend.zig`, `weights.zig`, `residency.zig`,
+`snapshot.zig`, `config.zig`, `tp.zig`, `native/glm_ax.zig`, `glm_ax.metal`, `glm_ax_sparse.metal`,
+`glm_ax_mpp.metal`, `tests/glm_ax_run.zig`, `tests/glm_ax_tp.zig`):
+
+- `GLM_AX_TP_RANKS=2` with `GLM_AX_TP_SETTINGS=<json>` and `GLM_AX_TP_RANK=0|1`: every expert's and dense MLP's
+  intermediate channels are split between the ranks (`GLM_AX_TP_CHANNELS`, rank 0's share of 2048; 1152 measured),
+  `GLM_AX_TP_HEADS=1` gives each rank 32 of the 64 attention heads from `q_b` on, `GLM_AX_TP_KV=replicated` keeps
+  the caches whole on both ranks. The ranks' fp32 partials are added in rank order on both; prompt chunks send
+  bf16 partials (`GLM_AX_TP_FP32=1` sends fp32). `GLM_AX_TP_CACHE_GB` caps rank 0's cache budget to what rank 1
+  can mirror.
+- The residency set is the default under tensor parallel when exchanges spin (no slow first chunk after idle).
+- Drafters (`GLM_AX_DSPARK`, `GLM_AX_DFLASH2`, `GLM_AX_DUAL`) load on rank 0 under tensor parallel: their taps are
+  read from the summed residual there.
+- Timing tools: `GLM_AX_SKIP_STAGES`, `GLM_NO_EOS`, `GLM_AX_TRACE` prompt-chunk lines.
+
+Changed upstream files:
+
+| Path | Change |
+|---|---|
+| `zig/src/core/checkpoint_metal.zig` | `GLM_AX_REMOTE_SHARDS=<local>@<remote>:<port>,...`: a rank reads its tensors' bytes from another Mac's `shard_srv` over up to eight links instead of local files |
+| `zig/src/core/lane_host_srpt.zig` | `carry`: prompt steps that add no rows count toward the next step's fill rate (for `GLM_AX_STEPS`) |
+| `zig/build/exlr8.zig` | adds the `tf-gemm-bench` and `tf-glm-ax-tandem` build steps |
+| `zig/kernels/metal/sources.zig` | embeds `glm_ax_tp.metal` |
+
+Where the code comes from: all of it was written for this repository. The spin-wait's memory ordering (reads of
+the link's flag and the peer's part as `volatile coherent(system) device` behind a system-scope
+`atomic_thread_fence`) follows the way MLX's `fence.metal` waits on a shared flag
+([MLX](https://github.com/ml-explore/mlx), MIT; method only, no source text). The release bundle carries
+`libmcdma-fabric.dylib` built unmodified from [ashhart/MCDMA](https://github.com/ashhart/MCDMA) (Apache-2.0,
+commit `c07ca4e28ed129f56c26ae25233b5063495b59f3`) with its licence. Tensor parallelism after Megatron-LM
+(Shoeybi et al., 2019).

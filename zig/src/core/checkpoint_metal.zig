@@ -72,21 +72,40 @@ pub const Checkpoint = struct {
 
     /// As addFileSplit, selecting any tensor starting with one of `prefixes` (empty selects all).
     pub fn addFileSplitPrefixes(self: *Checkpoint, device: mtl.Device, path: [:0]const u8, prefix: []const u8, prefixes: []const []const u8, later: ?Later) !void {
-        const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY });
-        if (fd < 0) {
-            std.log.err("cannot open {s}", .{path});
-            return error.OpenFailed;
+        const use_remote = Remote.ensureInit();
+        var fd: platform.c.fd_t = -1;
+        var file_size: usize = 0;
+        if (use_remote) {
+            const rf = Remote.openFile(path) catch {
+                std.log.err("cannot open remote shard {s}", .{path});
+                return error.OpenFailed;
+            };
+            fd = rf.fd;
+            file_size = rf.size;
+        } else {
+            fd = platform.c.open(path, .{ .ACCMODE = .RDONLY });
+            if (fd < 0) {
+                std.log.err("cannot open {s}", .{path});
+                return error.OpenFailed;
+            }
+            const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
+            if (end < 8) {
+                _ = platform.c.close(fd);
+                return error.BadSafetensors;
+            }
+            file_size = std.math.cast(usize, end) orelse {
+                _ = platform.c.close(fd);
+                return error.BadSafetensors;
+            };
         }
         var held = false;
-        defer if (!held) {
+        defer if (!held and fd >= 0) {
             file_cache.release(fd);
             _ = platform.c.close(fd);
         };
+        if (file_size < 8) return error.BadSafetensors;
         var head: [8]u8 = undefined;
         try readAll(fd, &head, 0);
-        const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
-        if (end < 8) return error.BadSafetensors;
-        const file_size = std.math.cast(usize, end) orelse return error.BadSafetensors;
         const header_len = try st.headerSize(std.mem.readInt(u64, &head, .little), file_size);
         const header = try self.allocator.alloc(u8, header_len);
         defer self.allocator.free(header);
@@ -181,7 +200,7 @@ pub const Checkpoint = struct {
         const d = self.deferred.get(name) orelse return error.MissingTensor;
         if (from > d.bytes or dest.len > d.bytes - from) return error.ShortRead;
         const fd = self.files.items[d.file].fd;
-        if (fd < 0) return error.ShardClosed;
+        if (fd == -1) return error.ShardClosed;
         try readInto(fd, dest, d.at + from);
     }
 
@@ -196,11 +215,13 @@ pub const Checkpoint = struct {
 
     /// Close the files the deferred tensors live in, once load has read them.
     pub fn closeFiles(self: *Checkpoint) void {
-        for (self.files.items) |*file| if (file.fd >= 0) {
-            file_cache.release(file.fd);
-            _ = platform.c.close(file.fd);
+        for (self.files.items) |*file| {
+            if (file.fd >= 0) {
+                file_cache.release(file.fd);
+                _ = platform.c.close(file.fd);
+            }
             file.fd = -1;
-        };
+        }
     }
 
     /// Name the tensors a safetensors `header` places in `buffer`, its data region of `data_len` bytes.
@@ -314,10 +335,189 @@ pub const Stage = struct {
     }
 };
 
+
+// --- Zero-disk 4xTB5 remote shard reader (8 persistent pooled sockets, src@dst:port) ---
+const Remote = struct {
+    const SockAddrIn = extern struct {
+        sin_len: u8 = @sizeOf(SockAddrIn),
+        sin_family: u8 = 2, // AF_INET
+        sin_port: u16 = 0,
+        sin_addr: u32 = 0,
+        sin_zero: [8]u8 = @splat(0),
+    };
+    extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+    extern "c" fn bind(s: c_int, addr: *const SockAddrIn, len: u32) c_int;
+    extern "c" fn connect(s: c_int, addr: *const SockAddrIn, len: u32) c_int;
+    extern "c" fn send(s: c_int, buf: *const anyopaque, len: usize, flags: c_int) isize;
+    extern "c" fn recv(s: c_int, buf: *anyopaque, len: usize, flags: c_int) isize;
+    extern "c" fn setsockopt(s: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+    extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
+
+    const Ep = struct { src: u32, dst: u32, port: u16 };
+    const Slot = struct {
+        lock: std.atomic.Value(u32) = .init(0),
+        sock: c_int = -1,
+        ep_idx: usize = 0,
+    };
+    var eps: [8]Ep = undefined;
+    var n_eps: usize = 0;
+    var slots: [8]Slot = @splat(.{});
+    var inited: std.atomic.Value(u32) = .init(0);
+    var rr: std.atomic.Value(usize) = .init(0);
+
+    fn parseIp(ip_s: []const u8) ?u32 {
+        var ip_z: [64]u8 = undefined;
+        if (ip_s.len == 0 or ip_s.len >= ip_z.len) return null;
+        @memcpy(ip_z[0..ip_s.len], ip_s);
+        ip_z[ip_s.len] = 0;
+        var addr_be: u32 = 0;
+        if (inet_pton(2, @ptrCast(&ip_z), &addr_be) != 1) return null;
+        return addr_be;
+    }
+
+    fn ensureInit() bool {
+        const st0 = inited.load(.acquire);
+        if (st0 != 0) return st0 == 2;
+        const env = std.c.getenv("GLM_AX_REMOTE_SHARDS") orelse {
+            inited.store(1, .release);
+            return false;
+        };
+        const span = std.mem.span(env);
+        if (span.len == 0) {
+            inited.store(1, .release);
+            return false;
+        }
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, span, ',');
+        while (it.next()) |tok| {
+            if (count >= 8) break;
+            const col = std.mem.indexOfScalar(u8, tok, ':') orelse continue;
+            const host_part = tok[0..col];
+            const port = std.fmt.parseInt(u16, tok[col + 1 ..], 10) catch continue;
+            var src_be: u32 = 0;
+            var dst_s: []const u8 = host_part;
+            if (std.mem.indexOfScalar(u8, host_part, '@')) |at_i| {
+                src_be = parseIp(host_part[0..at_i]) orelse continue;
+                dst_s = host_part[at_i + 1 ..];
+            }
+            const dst_be = parseIp(dst_s) orelse continue;
+            eps[count] = .{ .src = src_be, .dst = dst_be, .port = std.mem.nativeToBig(u16, port) };
+            count += 1;
+        }
+        n_eps = count;
+        for (0..slots.len) |k| slots[k].ep_idx = if (count > 0) k % count else 0;
+        inited.store(if (count > 0) 2 else 1, .release);
+        if (count > 0) std.log.info("checkpoint: remote shards enabled across {d} TB5 link(s)", .{count});
+        return count > 0;
+    }
+
+    fn acquireSlot() *Slot {
+        const start = rr.fetchAdd(1, .monotonic);
+        while (true) {
+            for (0..slots.len) |off| {
+                const sl = &slots[(start + off) % slots.len];
+                if (sl.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return sl;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn ensureConn(sl: *Slot) !c_int {
+        if (sl.sock >= 0) return sl.sock;
+        if (n_eps == 0) return error.OpenFailed;
+        const ep = eps[sl.ep_idx % n_eps];
+        const s = socket(2, 1, 0);
+        if (s < 0) return error.OpenFailed;
+        var one: c_int = 1;
+        var rbuf: c_int = 4 * 1024 * 1024;
+        _ = setsockopt(s, 6, 1, &one, @sizeOf(c_int)); // TCP_NODELAY
+        _ = setsockopt(s, 0xffff, 0x1002, &rbuf, @sizeOf(c_int)); // SO_RCVBUF
+        if (ep.src != 0) {
+            var lsa = SockAddrIn{ .sin_port = 0, .sin_addr = ep.src };
+            if (bind(s, &lsa, @sizeOf(SockAddrIn)) < 0) {
+                _ = platform.c.close(s);
+                return error.OpenFailed;
+            }
+        }
+        var sa = SockAddrIn{ .sin_port = ep.port, .sin_addr = ep.dst };
+        if (connect(s, &sa, @sizeOf(SockAddrIn)) < 0) {
+            _ = platform.c.close(s);
+            return error.OpenFailed;
+        }
+        sl.sock = s;
+        return s;
+    }
+
+    fn dropConn(sl: *Slot) void {
+        if (sl.sock >= 0) {
+            _ = platform.c.close(sl.sock);
+            sl.sock = -1;
+        }
+    }
+
+    fn sendAll(sl: *Slot, data: []const u8) !void {
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = send(sl.sock, data.ptr + off, data.len - off, 0);
+            if (n <= 0) {
+                dropConn(sl);
+                return error.ShortRead;
+            }
+            off += @intCast(n);
+        }
+    }
+
+    fn recvAll(sl: *Slot, data: []u8) !void {
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = recv(sl.sock, data.ptr + off, data.len - off, 0);
+            if (n <= 0) {
+                dropConn(sl);
+                return error.ShortRead;
+            }
+            off += @intCast(n);
+        }
+    }
+
+    fn openFile(path: [:0]const u8) !struct { fd: platform.c.fd_t, size: usize } {
+        const sl = acquireSlot();
+        defer sl.lock.store(0, .release);
+        _ = try ensureConn(sl);
+        const base = std.fs.path.basename(path);
+        if (base.len == 0 or base.len > 255) return error.OpenFailed;
+        var req: [3 + 256]u8 = undefined;
+        req[0] = 1;
+        std.mem.writeInt(u16, req[1..3], @intCast(base.len), .little);
+        @memcpy(req[3..][0..base.len], base);
+        try sendAll(sl, req[0 .. 3 + base.len]);
+        var rep: [12]u8 = undefined;
+        try recvAll(sl, &rep);
+        const id = std.mem.readInt(u32, rep[0..4], .little);
+        const fsz = std.mem.readInt(u64, rep[4..12], .little);
+        if (id == 0xFFFFFFFF) return error.OpenFailed;
+        return .{ .fd = -1000 - @as(platform.c.fd_t, @intCast(id)), .size = @intCast(fsz) };
+    }
+
+    fn readBytes(id: u32, dest: []u8, at: usize) !void {
+        if (dest.len == 0) return;
+        const sl = acquireSlot();
+        defer sl.lock.store(0, .release);
+        _ = try ensureConn(sl);
+        var req: [21]u8 = undefined;
+        req[0] = 2;
+        std.mem.writeInt(u32, req[1..5], id, .little);
+        std.mem.writeInt(u64, req[5..13], @intCast(at), .little);
+        std.mem.writeInt(u64, req[13..21], @intCast(dest.len), .little);
+        try sendAll(sl, &req);
+        try recvAll(sl, dest);
+    }
+};
+
 /// The most one pread asks for: macOS refuses a count above INT_MAX, so a longer span takes several calls.
 const max_pread = 1 << 30;
 
 fn readAll(fd: platform.c.fd_t, dest: []u8, at: usize) !void {
+    if (fd <= -1000) return Remote.readBytes(@intCast(-1000 - fd), dest, at);
     var done: usize = 0;
     while (done < dest.len) {
         const n = platform.c.pread(fd, dest.ptr + done, @min(dest.len - done, max_pread), @intCast(at + done));

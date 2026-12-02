@@ -10,6 +10,9 @@ pub const Srpt = struct {
     round_tokens: f64 = 0, // the tokens a round commits, all streams together, averaged with it
     rounds: u32 = 0, // rounds sampled: their plain mean until `round_alpha` takes over
     think_ema: f64 = 0, // EMA of the think blocks this server has seen close, in tokens; 0 until one has
+    carry: bool = false, // a family that steps a prompt chunk over several calls (glm_ax GLM_AX_STEPS layer slices): calls
+    // that add no rows still count, their time carried into the next call that does
+    carry_ns: i64 = 0,
 
     pub const alpha = 0.25; // the weight a new fill sample carries
     pub const round_alpha = 1.0 / 32.0; // drafts land in bursts: a round's tokens swing threefold, a stretch of them doesn't
@@ -31,8 +34,14 @@ pub const Srpt = struct {
 
     /// A prompt step that filled `rows` in `ns`: its rows' fill time. No rows shown is no sample.
     pub fn filled(s: *Srpt, rows: u64, ns: i64) void {
-        if (rows == 0 or ns <= 0) return;
-        s.fill_ns_row = ema(s.fill_ns_row, @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(rows)));
+        if (ns <= 0) return;
+        if (rows == 0) {
+            if (s.carry) s.carry_ns +|= ns;
+            return;
+        }
+        const t = ns +| s.carry_ns;
+        s.carry_ns = 0;
+        s.fill_ns_row = ema(s.fill_ns_row, @as(f64, @floatFromInt(t)) / @as(f64, @floatFromInt(rows)));
     }
 
     /// A decode round of `ns` that committed `tokens` over every live stream.
@@ -299,4 +308,16 @@ test "srpt: a think block that closes in the round that ends its reply joins the
     try std.testing.expectEqual(@as(f64, 4), s.think_ema);
     s.seen(&r);
     try std.testing.expectEqual(@as(f64, 4), s.think_ema);
+}
+
+test "carry: calls that add no rows count toward the next call's rows" {
+    var s: Srpt = .{ .on = true, .carry = true };
+    s.filled(0, 300);
+    s.filled(0, 300);
+    s.filled(100, 400);
+    try std.testing.expectEqual(@as(f64, 10), s.fill_ns_row);
+    var off: Srpt = .{ .on = true };
+    off.filled(0, 300);
+    off.filled(100, 400);
+    try std.testing.expectEqual(@as(f64, 4), off.fill_ns_row);
 }
